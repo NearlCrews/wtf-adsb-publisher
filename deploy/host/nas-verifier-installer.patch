@@ -1,16 +1,19 @@
 --- a/bin/install-runtime-maintenance
 +++ b/bin/install-runtime-maintenance
-@@ -25,0 +26,2 @@
+@@ -25,0 +26,4 @@
 +  wtf-adsb-nas-verify.service
 +  wtf-adsb-nas-verify.timer
-@@ -39,0 +42 @@
++  wtf-adsb-nas-sync.service
++  wtf-adsb-nas-sync.timer
+@@ -39,0 +44,2 @@
 +  wtf-adsb-nas-verify.timer
-@@ -64,0 +68 @@
++  wtf-adsb-nas-sync.timer
+@@ -64,0 +71 @@
 +  "${ROOT_DIR}/adsb/scripts/wtf_adsb_verify_nas.py" \
-@@ -85,2 +88,0 @@
+@@ -85,2 +91,0 @@
 -systemd-analyze verify "${unit_paths[@]}"
 -
-@@ -91,0 +94,7 @@
+@@ -91,0 +97,7 @@
 +
 +# Root runs the mirror verifier with its restricted SSH key. Install a
 +# root-owned copy rather than executing a script writable by the operator.

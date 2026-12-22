@@ -1,0 +1,17 @@
+[Unit]
+Description=Synchronize the latest coordinated WTF ADS-B backup to the NAS
+After=network-online.target tailscaled.service ear-nas-backup.service
+Wants=network-online.target
+Before=wtf-adsb-nas-verify.service
+OnFailure=wtf-adsb-nas-verify.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/wtf-adsb-nas-verify.env
+ExecStart=/usr/local/sbin/wtf-adsb-verify-nas --destination ${WTF_ADSB_NAS_DEST} --identity ${WTF_ADSB_NAS_KEY} --sync
+TimeoutStartSec=100min
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes

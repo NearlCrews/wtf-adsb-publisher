@@ -1,0 +1,10 @@
+[Unit]
+Description=Synchronize the latest coordinated backup to the NAS weekly
+
+[Timer]
+OnCalendar=Mon *-*-* 04:30:00
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -60,6 +60,15 @@ permissions, directory timestamps, hard-link relationships, or remote-only
 files. A successful comparison does not prove an independent restore or an S3
 upload.
 
+The optional weekly NAS synchronization runs after the host mirror and before
+the read-only verification. It selects the same latest completed bundle,
+creates its directory structure, transfers only that bundle without deleting
+remote files, and checks it with the same checksum comparison. It uses both the
+maintenance lock and `/run/ear-nas-backup.lock` so it cannot overlap the host
+mirror. A missing or unsafe lock, an incomplete newer bundle, a failed transfer,
+or a differing checksum fails the service. Synchronization does not prove that
+the NAS uploaded the bundle to S3 or that it can be restored independently.
+
 If installing the rendered service as root, install its script as a root-owned
 executable at `/usr/local/sbin/wtf-adsb-verify-nas`, and create the root-owned
 mode-0600 `/etc/wtf-adsb-nas-verify.env` with `WTF_ADSB_NAS_DEST` set to an
@@ -67,11 +76,13 @@ existing write-only rsync destination in `user@host:` form and
 `WTF_ADSB_NAS_KEY` set to its absolute root-owned private SSH identity. Review
 the timer so it runs after both the coordinated backup and the host mirror.
 The SSH host key must already be trusted by root. Install and enable the
-rendered service and timer through the host's normal unit installer. A
-[reference installer patch](../deploy/host/nas-verifier-installer.patch) shows
+rendered verification and synchronization services and timers through the
+host's normal unit installer. Review their schedule alongside the NAS upload
+schedule; a synchronization after an upload will not be included until a later
+upload. The [reference installer patch](../deploy/host/nas-verifier-installer.patch) shows
 how this host installs a root-owned script and its units; review and adapt it to
 the actual installer. The rendered observer adds a metric and uses its existing
-local notification path when the optional verifier fails or its status cannot
+local notification path when either optional service fails or its status cannot
 be read. Configure a separately verified alert channel for unattended hosts.
 
 ## Optional ultrafeeder shutdown wrapper

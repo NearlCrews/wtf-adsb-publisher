@@ -381,23 +381,33 @@ def collect(now):
     return metrics, sorted(set(problems))
 
 
-def mirror_verifier_status():
-    """Return the optional mirror verifier's result, or None when not installed."""
+def mirror_unit_status(name):
+    """Return an optional mirror job's result, or None when not installed."""
     output = command(
-        ["systemctl", "show", "wtf-adsb-nas-verify.service", "--property=LoadState", "--property=Result"]
+        ["systemctl", "show", f"wtf-adsb-nas-{name}.service", "--property=LoadState", "--property=Result"]
     )
     fields = dict(line.split("=", 1) for line in output.splitlines())
     if fields.get("LoadState") == "not-found":
         return None
     if fields.get("LoadState") != "loaded" or not fields.get("Result"):
-        raise ValueError("Invalid mirror verifier service status")
+        raise ValueError("Invalid mirror service status")
     timer = command(
-        ["systemctl", "show", "wtf-adsb-nas-verify.timer", "--property=LoadState", "--property=ActiveState"]
+        ["systemctl", "show", f"wtf-adsb-nas-{name}.timer", "--property=LoadState", "--property=ActiveState"]
     )
     timer_fields = dict(line.split("=", 1) for line in timer.splitlines())
     if timer_fields.get("LoadState") != "loaded" or not timer_fields.get("ActiveState"):
-        raise ValueError("Invalid mirror verifier timer status")
+        raise ValueError("Invalid mirror timer status")
     return fields["Result"] == "success" and timer_fields["ActiveState"] == "active"
+
+
+def mirror_verifier_status():
+    """Return the optional mirror verifier's result, or None when not installed."""
+    return mirror_unit_status("verify")
+
+
+def mirror_sync_status():
+    """Return the optional mirror synchronizer's result, or None when not installed."""
+    return mirror_unit_status("sync")
 
 
 def transition(previous, problems, now, maintenance=False):
@@ -559,6 +569,15 @@ def main():
         except (OSError, ValueError, subprocess.SubprocessError):
             metrics.add("adsb_backup_mirror_ok", 0)
             problems.append("ADS-B backup: NAS mirror verification status unavailable")
+        try:
+            sync_ok = mirror_sync_status()
+            if sync_ok is not None:
+                metrics.add("adsb_backup_mirror_sync_ok", int(sync_ok))
+                if not sync_ok:
+                    problems.append("ADS-B backup: NAS mirror synchronization failed")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            metrics.add("adsb_backup_mirror_sync_ok", 0)
+            problems.append("ADS-B backup: NAS mirror synchronization status unavailable")
         metrics.add("adsb_observer_timestamp_seconds", now)
         metrics.add("adsb_maintenance", int(maintenance))
         state, event = transition(previous, problems, now, maintenance)

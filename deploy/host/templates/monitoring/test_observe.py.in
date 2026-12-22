@@ -26,6 +26,8 @@ class MirrorVerifierStatusTests(unittest.TestCase):
         for outputs, expected in cases:
             with self.subTest(outputs=outputs), patch.object(observer, "command", side_effect=outputs):
                 self.assertEqual(observer.mirror_verifier_status(), expected)
+            with self.subTest(sync_outputs=outputs), patch.object(observer, "command", side_effect=outputs):
+                self.assertEqual(observer.mirror_sync_status(), expected)
 
     def test_failed_check_enters_existing_sustained_alert_and_metrics(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -36,6 +38,7 @@ class MirrorVerifierStatusTests(unittest.TestCase):
                 patch.object(observer, "STATE", root / "state"),
                 patch.object(observer, "collect", side_effect=lambda _: (observer.Metrics(), [])),
                 patch.object(observer, "mirror_verifier_status", return_value=False),
+                patch.object(observer, "mirror_sync_status", return_value=None),
                 patch.object(observer.time, "time", side_effect=[1000, 1301]),
                 patch.object(sys, "argv", ["observe.py", "--no-notify"]),
                 patch("builtins.print"),
@@ -45,6 +48,26 @@ class MirrorVerifierStatusTests(unittest.TestCase):
             state = json.loads((root / "state/state.json").read_text())
             self.assertIn("ADS-B backup: NAS mirror verification failed", state["sustained"])
             self.assertIn("adsb_backup_mirror_ok 0", (root / "textfile/adsb.prom").read_text())
+
+    def test_failed_sync_enters_existing_sustained_alert_and_metrics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "textfile").mkdir()
+            with (
+                patch.object(observer, "ROOT", root),
+                patch.object(observer, "STATE", root / "state"),
+                patch.object(observer, "collect", side_effect=lambda _: (observer.Metrics(), [])),
+                patch.object(observer, "mirror_verifier_status", return_value=None),
+                patch.object(observer, "mirror_sync_status", return_value=False),
+                patch.object(observer.time, "time", side_effect=[1000, 1301]),
+                patch.object(sys, "argv", ["observe.py", "--no-notify"]),
+                patch("builtins.print"),
+            ):
+                observer.main()
+                observer.main()
+            state = json.loads((root / "state/state.json").read_text())
+            self.assertIn("ADS-B backup: NAS mirror synchronization failed", state["sustained"])
+            self.assertIn("adsb_backup_mirror_sync_ok 0", (root / "textfile/adsb.prom").read_text())
 
     def test_invalid_status_is_not_reported_as_success(self):
         with patch.object(observer, "command", return_value="LoadState=loaded\n"):
@@ -114,6 +137,8 @@ class AlertPolicyTests(unittest.TestCase):
                 patch.object(observer, "ROOT", root),
                 patch.object(observer, "EMAIL_CONFIG", config),
                 patch.object(observer, "collect", return_value=(observer.Metrics(), ["fault"])),
+                patch.object(observer, "mirror_verifier_status", return_value=None),
+                patch.object(observer, "mirror_sync_status", return_value=None),
                 patch.object(observer, "notify", return_value=True) as desktop,
                 patch.object(observer, "notify_email", side_effect=[False, True]) as email,
                 patch.object(observer.time, "time", side_effect=[1000, 1100, 1300]),

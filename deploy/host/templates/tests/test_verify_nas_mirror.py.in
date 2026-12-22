@@ -1,5 +1,6 @@
-"""The mirror check fails closed and never changes the remote backup."""
+"""Mirror verification and synchronization fail closed."""
 
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -115,6 +116,85 @@ class MirrorTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as error:
                     mirror.compare(Path("/example/snapshot"), "user@nas:", Path("/root/private-key"))
                 self.assertNotIn("private", str(error.exception))
+
+    def test_sync_creates_directories_then_copies_only_the_bundle_and_checks_it(self):
+        root = self.snapshot("20261222T110000Z")
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0)
+        with (
+            patch.object(Path, "lstat", return_value=info),
+            patch.object(mirror.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run,
+            patch.object(mirror, "compare") as compare,
+        ):
+            mirror.sync(root, "user@nas:", Path("/root/private-key"))
+        self.assertEqual(run.call_count, 2)
+        first, second = (call.args[0] for call in run.call_args_list)
+        self.assertIn("--include=*/", first)
+        self.assertIn("--exclude=*", first)
+        self.assertIn(str(root / "local"), first)
+        self.assertIn("--no-inc-recursive", second)
+        self.assertIn("--checksum", second)
+        self.assertTrue(all(str(root / name) in second for name in mirror.MEMBERS))
+        self.assertTrue(
+            all("--delete" not in argument for command in (first, second) for argument in command)
+        )
+        compare.assert_called_once_with(root, "user@nas:", Path("/root/private-key"))
+
+    def test_sync_stops_on_either_transfer_failure_without_comparing(self):
+        root = self.snapshot("20261222T110000Z")
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0)
+        for codes in ((1,), (0, 1)):
+            with (
+                self.subTest(codes=codes),
+                patch.object(Path, "lstat", return_value=info),
+                patch.object(
+                    mirror.subprocess, "run", side_effect=[SimpleNamespace(returncode=c) for c in codes]
+                ),
+                patch.object(mirror, "compare") as compare,
+                self.assertRaisesRegex(ValueError, "synchronization failed"),
+            ):
+                mirror.sync(root, "user@nas:", Path("/root/private-key"))
+            compare.assert_not_called()
+
+    def test_sync_rejects_links_before_running_rsync(self):
+        root = self.snapshot("20261222T110000Z")
+        (root / "local/link").symlink_to(root / "ghost.tar")
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0)
+        with (
+            patch.object(Path, "lstat", return_value=info),
+            patch.object(mirror.subprocess, "run") as run,
+            self.assertRaisesRegex(ValueError, "link or special"),
+        ):
+            mirror.sync(root, "user@nas:", Path("/root/private-key"))
+        run.assert_not_called()
+
+    def test_host_mirror_lock_excludes_a_running_host_backup(self):
+        path = self.host / "mirror.lock"
+        path.touch(mode=0o600)
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0)
+        with (
+            path.open("r") as held,
+            patch.object(mirror, "MIRROR_LOCK", path),
+            patch.object(mirror.os, "fstat", return_value=info),
+        ):
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError), mirror.host_mirror_lock():
+                self.fail("A concurrent host backup acquired the lock")
+
+    def test_host_mirror_lock_rejects_unsafe_owner_or_mode(self):
+        path = self.host / "mirror.lock"
+        path.touch()
+        for info in (
+            SimpleNamespace(st_mode=stat.S_IFREG | 0o666, st_uid=0),
+            SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=1),
+        ):
+            with (
+                self.subTest(info=info),
+                patch.object(mirror, "MIRROR_LOCK", path),
+                patch.object(mirror.os, "fstat", return_value=info),
+                self.assertRaisesRegex(ValueError, "host mirror lock"),
+                mirror.host_mirror_lock(),
+            ):
+                self.fail("An unsafe host lock was accepted")
 
     def test_invalid_destination_or_nonprivate_key_fails(self):
         with self.assertRaisesRegex(ValueError, "destination"):

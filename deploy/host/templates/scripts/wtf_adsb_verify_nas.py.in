@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Compare a completed coordinated backup with a write-only rsync mirror."""
+"""Verify or explicitly synchronize a completed bundle to an rsync mirror."""
 
 import argparse
 import fcntl
@@ -9,11 +9,13 @@ import re
 import shlex
 import stat
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HOST = Path("@@HOST_ROOT@@")
 LOCK = Path("@@PUBLISHER_ROOT@@/.private/container/control/maintenance-owner.lock")
+MIRROR_LOCK = Path("/run/ear-nas-backup.lock")
 SNAPSHOT = re.compile(r"wtf-adsb-coordinated-([0-9]{8}T[0-9]{6}Z)")
 DESTINATION = re.compile(r"[a-z_][a-z0-9_.-]{0,63}@[A-Za-z0-9][A-Za-z0-9.-]*:")
 MEMBERS = ("local", "ghost.tar", "site.tar", "images.tar", "bundle.json")
@@ -76,16 +78,15 @@ def validate_local_tree(root):
                 raise ValueError("Coordinated backup contains a link or special entry")
 
 
-def compare(root, destination, key):
-    """Compare files and directory presence without changing either copy."""
+def mirror_ssh(destination, key):
+    """Validate the restricted destination and return a quoted SSH command."""
     if not DESTINATION.fullmatch(destination):
         raise ValueError("Invalid mirror destination")
     key = Path(key)
     info = key.lstat()
     if not key.is_absolute() or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
         raise ValueError("Mirror SSH identity must be a root-owned private file")
-    validate_local_tree(root)
-    ssh = shlex.join(
+    return shlex.join(
         [
             "ssh",
             "-i",
@@ -100,6 +101,12 @@ def compare(root, destination, key):
             "StrictHostKeyChecking=yes",
         ]
     )
+
+
+def compare(root, destination, key):
+    """Compare files and directory presence without changing either copy."""
+    ssh = mirror_ssh(destination, key)
+    validate_local_tree(root)
     result = subprocess.run(
         [
             "rsync",
@@ -130,16 +137,76 @@ def compare(root, destination, key):
         raise ValueError("Mirror is missing entries or differs from the completed backup")
 
 
+def sync(root, destination, key):
+    """Copy only the selected completed bundle, then verify it without deletion."""
+    ssh = mirror_ssh(destination, key)
+    validate_local_tree(root)
+    common = ["--relative", "--timeout=600", "-e", ssh]
+    commands = (
+        [
+            "rsync",
+            "--recursive",
+            "--no-inc-recursive",
+            *common,
+            "--include=*/",
+            "--exclude=*",
+            "--omit-dir-times",
+            "--chmod=Du+rwx",
+            str(root / "local"),
+            destination,
+        ],
+        [
+            "rsync",
+            "-rlptH",
+            "--no-inc-recursive",
+            *common,
+            "--one-file-system",
+            "--no-specials",
+            "--no-devices",
+            "--checksum",
+            "--chmod=Du+rwx,Fu+rw",
+            *(str(root / name) for name in MEMBERS),
+            destination,
+        ],
+    )
+    for command in commands:
+        result = subprocess.run(
+            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5400, check=False
+        )
+        if result.returncode:
+            raise ValueError(f"Mirror synchronization failed (rsync exit {result.returncode})")
+    compare(root, destination, key)
+
+
+@contextmanager
+def host_mirror_lock():
+    """Exclude the host-wide mirror while preserving its existing lock file."""
+    descriptor = os.open(MIRROR_LOCK, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "r") as mirror_lock:
+        info = os.fstat(mirror_lock.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("Invalid host mirror lock")
+        fcntl.flock(mirror_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--destination", required=True)
     parser.add_argument("--identity", required=True, type=Path)
+    parser.add_argument(
+        "--sync", action="store_true", help="Copy the latest completed bundle before checking"
+    )
     args = parser.parse_args()
     descriptor = os.open(LOCK, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(descriptor, "r") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         root = latest_snapshot(HOST, datetime.now(timezone.utc))
-        compare(root, args.destination, args.identity)
+        if args.sync:
+            with host_mirror_lock():
+                sync(root, args.destination, args.identity)
+        else:
+            compare(root, args.destination, args.identity)
     print("Coordinated backup mirror comparison passed; independent restore not verified")
 
 
