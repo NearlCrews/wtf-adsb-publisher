@@ -178,11 +178,18 @@ class _BatchWriter:
         self.entries = []
         self.changes = []
         self.producer = None
+        self.producer_key = None
         self.versions = {}
         self.declarations = {}
         self.size = 0
 
-    def append(self, change, producer):
+    def append(self, change, producer, *, producer_key=None):
+        if producer_key is None:
+            producer_key = wire.canonical(producer).decode()
+        if not isinstance(producer_key, str) or wire.canonical(wire.loads(producer_key)) != wire.canonical(
+            producer
+        ):
+            raise StageError("Retained producer representation is invalid")
         observation = change.get("observation", {})
         extensions = observation.get("extensions", []) if isinstance(observation, dict) else []
         if not isinstance(extensions, list):
@@ -199,11 +206,12 @@ class _BatchWriter:
         if self.changes and (
             len(self.changes) >= MAX_BATCH_CHANGES
             or self.size + len(encoded) > MAX_BATCH_CONTENT
-            or producer != self.producer
+            or producer_key != self.producer_key
             or any(self.versions.get(name, version) != version for name, version in version_pairs)
         ):
             self.flush()
         self.producer = producer
+        self.producer_key = producer_key
         self.changes.append(change)
         self.size += len(encoded)
         for name, version in version_pairs:
@@ -249,6 +257,7 @@ class _BatchWriter:
         )
         self.changes = []
         self.producer = None
+        self.producer_key = None
         self.versions = {}
         self.declarations = {}
         self.size = 0
@@ -322,7 +331,7 @@ def _replay_history(source, staged, inbox, cursor, selected, provenance, writer)
             or wire.canonical(wire.loads(row[2])) != wire.canonical(wire.loads(origin))
         ):
             raise StageError("Staged producer history differs from the original")
-        writer.append(change, wire.loads(origin))
+        writer.append(change, wire.loads(row[2]), producer_key=row[2])
     if expected - 1 != cursor or next(imported, None) is not None:
         raise StageError("Staged inbox does not cover the complete original producer")
     if seen != selected or next(held, None) is not None:

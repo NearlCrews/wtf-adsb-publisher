@@ -318,7 +318,9 @@ observations, mismatched extension declarations, or privacy provenance that
 does not match the producer history.
 
 The tool rebuilds a feed for the new generation and imports it into a new
-inbox. It compares unrelated materialized observations and their relevant
+inbox. Its batch boundaries preserve the producer's stored representation so
+the compatible engine can replay the same batches and append new changes. It
+compares unrelated materialized observations and their relevant
 extension schema declarations with the held inbox, preserves existing quarantine,
 and conservatively quarantines extensions until their approved schemas are
 supplied on a later import. It restores the explicitly local privacy tombstones
@@ -329,6 +331,9 @@ the local tombstones and provenance table; if a case term matches
 them, staging refuses the result. Literal matches in unrelated identifiers or
 checksum text also cause refusal and require review. A separate scan checks the
 new feed for case terms and selected event IDs, but cannot prove complete erasure.
+The engine revision used for the cross-project check is in
+[compatible-engine.txt](../.github/compatible-engine.txt); update it when the
+deployed engine changes.
 
 First let the producer deliver and the inbox import the complete outbox, then
 stop the engine and drain publishing. If new producer changes appear before the

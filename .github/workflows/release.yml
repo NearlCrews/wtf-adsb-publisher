@@ -23,6 +23,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Read compatible engine revision
+        id: engine
+        run: |
+          read -r revision < .github/compatible-engine.txt
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+      - name: Check out compatible engine for privacy handoff
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NearlCrews/wtf-adsb-engine
+          ref: ${{ steps.engine.outputs.revision }}
+          path: .private/integration/wtf-adsb-engine
+          persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.14.0"
@@ -62,6 +75,7 @@ jobs:
       - run: make check
         env:
           UV_OFFLINE: "1"
+          WTF_ADSB_ENGINE_SOURCE: ${{ github.workspace }}/.private/integration/wtf-adsb-engine/src
       - run: make image IMAGE="$IMAGE"
       - run: make test-image IMAGE="$IMAGE"
       - name: Extract the image inventory

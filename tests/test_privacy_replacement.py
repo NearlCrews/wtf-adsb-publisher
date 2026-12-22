@@ -365,6 +365,29 @@ class ReplacementTests(unittest.TestCase):
         self.assertEqual(result["quarantined"], 2)
         self.assertFalse(result["health"]["ready"])
 
+    def test_batches_preserve_distinct_stored_producer_representations(self):
+        f = self.fixture
+        feed = f.root / "producer-representations"
+        health = {**f.manifest["health"], "ready": False, "complete": False}
+        meta = {"stream_id": f.batch["stream_id"], "generation": str(uuid.uuid4()), "synthetic": True}
+        writer = stage_privacy_replacement._BatchWriter(feed, meta, health, f.manifest["updated_at"], {})
+        producer = f.batch["producer"]
+        encodings = (json.dumps(producer, separators=(",", ":")), json.dumps(producer, indent=2))
+        for sequence, encoding in enumerate(encodings, 1):
+            change = copy.deepcopy(f.other_change)
+            change.update(sequence=sequence, event_id=str(uuid.uuid4()))
+            writer.append(change, producer, producer_key=encoding)
+        writer.finish(2)
+        manifest = wire.loads((feed / "manifest.json").read_bytes())
+        self.assertEqual(
+            [(entry["sequence_start"], entry["sequence_end"]) for entry in manifest["batches"]],
+            [(1, 1), (2, 2)],
+        )
+        result = ingest.ingest_directory(
+            feed, f.root / "producer-representations.sqlite3", allow_synthetic=True
+        )
+        self.assertEqual(len(result["observations"]), 2)
+
     def test_refuses_inbox_history_changed_without_state_change(self):
         with closing(sqlite3.connect(self.staged_inbox)) as db, db:
             db.execute("UPDATE feed_changes SET digest=? WHERE sequence=2", ("0" * 64,))
