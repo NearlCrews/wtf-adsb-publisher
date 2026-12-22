@@ -24,6 +24,8 @@ versions, and evidence contract versions are tracked separately.
   offline candidate-image checks.
 - Optional read-only checksum verification for a coordinated backup on a
   write-only rsync mirror.
+- A held producer staging copy for selected privacy cases, with a new generation
+  and rebuilt sequence numbers. Coordinated removal remains incomplete.
 
 - Stories for six engine kinds: winds aloft days, foreign military listings,
   operator first sightings, aerobatic practice, unlisted addresses, and

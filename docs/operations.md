@@ -273,6 +273,39 @@ files, SQLite memory, swap, or filesystem blocks may retain data. Include those
 locations in the case review.
 This tool is not a complete privacy erasure procedure.
 
+## Stage a producer for privacy removal
+
+`tools/stage_privacy_producer.py` creates a separate, held copy of a stopped
+engine's core `engine.sqlite3`. It takes the same private case file used for
+inbox staging. Under the producer's `engine.lock`, it removes the selected
+events and their retained change history, preserves and resequences unrelated
+changes, clears saved batches and artifacts, resets delivery cursors, and
+assigns a new generation. It validates retained changes and their materialized
+records, rejects dependencies on selected events, and scans the compacted copy
+for case terms and selected event IDs. Unsupported schemas, incomplete history,
+ambiguous dependencies, and unresolved scans stop the operation.
+
+The source and destination directories must be private and owned by the
+operator. The engine must be stopped, the destination must be new and outside
+the source directory, and the source may be at most 16 GiB. The destination
+filesystem needs free space of at least three times the source database size
+plus 1 GiB. With the mode-0600 case file described above, run:
+
+```sh
+.venv/bin/python tools/stage_privacy_producer.py --source /private/engine-state/engine.sqlite3 --case /private/case/case.json --destination /private/staging/engine.sqlite3
+```
+
+The result includes a `privacy_staging` marker. A compatible current engine
+refuses to start a marked database; older engines do not. Do not remove the
+marker or install the copy as live state. This tool does not sanitize the input
+journal or identity sidecars, rebuild or replace the feed, reconcile publisher
+inboxes and ledgers, update Ghost or static releases, or erase backups and
+external copies. The original database remains unchanged, although opening it
+may create or update its SQLite shared-memory index. Temporary files, SQLite
+journals, swap, and filesystem blocks can retain private data; an
+interrupted operation can leave a private `.privacy-producer-*` directory.
+The scan covers selected encodings and cannot prove complete erasure.
+
 ## Offline local feed retention
 
 `tools/compact_local_feed.py` is an operator-run coordinator for an engine and
