@@ -81,7 +81,10 @@ input. The script installs the release, then restarts the static server with
 Docker with Compose and `deploy/ghost-preview/` copied to
 `/opt/wtf-adsb/theme-preview`. Allow that one command, and no other, with a
 sudoers line such as this one for the account `deploy`; the script refuses a
-digest that is not 64 lowercase hex characters:
+release digest that is not 64 lowercase hex characters. It also accepts the
+explicit privacy assessment and retirement operations documented in
+[operations](operations.md#retire-a-static-rollback-for-a-privacy-case). The
+rule therefore permits the deployment account to retire a matching rollback:
 
 ```text
 deploy ALL=(root) NOPASSWD: /usr/bin/python3 /opt/wtf-adsb/theme-preview/receive-autopilot.py *
@@ -89,9 +92,10 @@ deploy ALL=(root) NOPASSWD: /usr/bin/python3 /opt/wtf-adsb/theme-preview/receive
 
 Install it with `visudo -f /etc/sudoers.d/wtf-adsb-deploy`. Because that rule
 runs the script as root, `/opt/wtf-adsb/theme-preview` and
-`receive-autopilot.py` must be owned by root, or by an account that already has
-full sudo, and must not be writable by `deploy`; otherwise `deploy` could change
-the script and run anything as root.
+`receive-autopilot.py`, `privacy_site_retire.py`, and `privacy_inventory.py`
+must be owned by root, or by an account that already has full sudo, and must
+not be writable by `deploy`; otherwise `deploy` could change the scripts and
+run anything as root.
 
 ## Privacy
 

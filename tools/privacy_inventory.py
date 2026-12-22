@@ -311,9 +311,8 @@ def _walk(root, report):
         pending.extend(children)
 
 
-def inventory(roots, terms):
-    """Scan only the named roots; report paths and term numbers, never matching contents."""
-    patterns = _patterns(terms)
+def _inventory(roots, patterns):
+    """Scan named roots using prevalidated patterns."""
     if not roots:
         raise ValueError("At least one private root is required")
     report = {"version": 1, "files_scanned": 0, "matches": {}, "unresolved": []}
@@ -347,6 +346,11 @@ def inventory(roots, terms):
         {"path": name, "terms": sorted(indices)} for name, indices in sorted(report["matches"].items())
     ]
     return report
+
+
+def inventory(roots, terms):
+    """Scan only the named roots; report paths and term numbers, never matching contents."""
+    return _inventory(roots, _patterns(terms))
 
 
 def main():

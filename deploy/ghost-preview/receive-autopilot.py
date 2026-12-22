@@ -335,6 +335,10 @@ def finish_install(journal):
 
 def recover():
     """Complete or roll back a pending install before accepting another one."""
+    for name in ("privacy-retire.json", "site-privacy-retired"):
+        path = ROOT / name
+        if path.exists() or path.is_symlink():
+            raise ValueError("An interrupted privacy retirement must be completed first")
     path = ROOT / "autopilot-install.json"
     if path.exists():
         journal = json.loads(path.read_text())
@@ -384,8 +388,33 @@ def receive(stream, expected):
 def main():
     os.umask(0o077)
     try:
-        print(json.dumps(receive(sys.stdin.buffer, sys.argv[1])))
-    except (OSError, ValueError, KeyError, IndexError, tarfile.TarError, subprocess.SubprocessError) as error:
+        if len(sys.argv) == 2 and sys.argv[1] in {"--privacy-assess", "--privacy-retire"}:
+            import privacy_site_retire
+
+            result = privacy_site_retire.run(
+                ROOT,
+                sys.argv[1],
+                sys.stdin.buffer,
+                writer_lock,
+                inventory,
+                production_site,
+                published_events,
+                write_json,
+                sync_directory,
+            )
+        else:
+            result = receive(sys.stdin.buffer, sys.argv[1])
+        print(json.dumps(result))
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        IndexError,
+        ImportError,
+        RecursionError,
+        tarfile.TarError,
+        subprocess.SubprocessError,
+    ) as error:
         raise SystemExit(f"Preview installation failed ({type(error).__name__}).") from None
 
 

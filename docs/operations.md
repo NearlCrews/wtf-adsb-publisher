@@ -610,6 +610,67 @@ prior backups, reconcile other consumers, or prove that external copies are
 gone. It also cannot detect every encoding or reference in a database value.
 Keep it private and do not install it independently of a coordinated recovery.
 
+## Retire a static rollback for a privacy case
+
+The static receiver normally keeps the previous site as a rollback copy. After
+a replacement production site has been published and verified, the receiver's
+explicit privacy operation can retire that old copy. Install the current
+`receive-autopilot.py`, `privacy_site_retire.py`, and `tools/privacy_inventory.py`
+as root-owned files in `/opt/wtf-adsb/theme-preview` on the static host. Keep
+that directory and all three files unwritable by the SSH deployment account.
+
+Fence and drain publishing before starting, and retain the activation hold.
+Use the case-bound Ghost ownership and assessment files to create a private
+request in a new private directory outside the input directories:
+
+```sh
+.venv/bin/python tools/prepare_privacy_static.py --case /private/case/case.json --ownership /private/bundles/case-001/ghost-ownership.json --assessment /private/assessments/case-001/assessment.json --hold /private/control/activation.hold --destination /private/static-case/static-request.json
+```
+
+The request contains the case terms, publisher record UUIDs, and the assessed
+identifiers, including former paths and Ghost IDs. It rejects ambiguous Ghost
+matches and missing post IDs. Add any other relevant literal terms to the case
+before preparing its stages. The scanner checks supported literal and encoded
+forms, and fails if it encounters content it cannot inspect. Keep the request
+and assessment private.
+
+With the SSH alias for the static host in `STATIC_HOST`, first assess the
+current production site and its rollback copy:
+
+```sh
+umask 077
+ssh "$STATIC_HOST" sudo -n python3 /opt/wtf-adsb/theme-preview/receive-autopilot.py --privacy-assess < /private/static-case/static-request.json > /private/static-case/static-assessment.json
+```
+
+The assessment returns a case digest, `site_sha256` and `backup_sha256`
+inventory digests, plus `backup_present` and `backup_matches` flags. It refuses
+a site that still contains a selected record or scanned case reference. If the
+matching rollback is present, bind the response to the same case and hold,
+writing a new request in another private directory:
+
+```sh
+.venv/bin/python tools/prepare_privacy_static.py --case /private/case/case.json --ownership /private/bundles/case-001/ghost-ownership.json --assessment /private/assessments/case-001/assessment.json --hold /private/control/activation.hold --site-assessment /private/static-case/static-assessment.json --destination /private/static-ready/static-retirement.json
+```
+
+Then run:
+
+```sh
+ssh "$STATIC_HOST" sudo -n python3 /opt/wtf-adsb/theme-preview/receive-autopilot.py --privacy-retire < /private/static-ready/static-retirement.json
+```
+
+The receiver checks both inventories again under its writer lock, journals the
+operation, moves the rollback out of the recovery path, and deletes it. It
+keeps a private completion receipt, so the same request can be retried safely.
+If interrupted, normal release recovery refuses to run until the same request
+finishes the retirement. Preserve the request until completion. A missing
+rollback is reported separately; a rollback with no detected case reference
+is not deleted.
+
+This removes one retained static copy. It does not clean Ghost, the current
+site, other releases or backups, caches, external copies, or filesystem
+snapshots, and the scan cannot prove absence of every transformed reference.
+Coordinate those locations before calling a privacy case complete.
+
 ## Offline local feed retention
 
 `tools/compact_local_feed.py` is an operator-run coordinator for an engine and
