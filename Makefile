@@ -5,7 +5,7 @@ THEME_TOOLS = npm --silent --prefix tools/ghost-theme run
 IMAGE ?= wtf-adsb-publisher:local
 export CHROMIUM_PATH
 
-.PHONY: lint lint-python lint-assets lint-deploy lint-theme theme-build test test-theme test-ghost check package docs test-wheel prepare-checks image test-image image-check
+.PHONY: lint lint-python lint-assets lint-deploy lint-theme theme-build test test-theme test-ghost test-ghost-db check package docs test-wheel prepare-checks image test-image image-check
 
 lint: lint-python lint-assets lint-deploy lint-theme
 
@@ -20,6 +20,7 @@ lint-assets:
 
 lint-deploy:
 	shellcheck deploy/vps/*.sh deploy/ghost/*.sh
+	shellcheck tools/install_ci_npm.sh
 	shellcheck -s bash deploy/host/templates/scripts/ultrafeeder-telegraf-run.in deploy/host/templates/scripts/check-ultrafeeder-image.in
 	$(PYTHON) tools/lint_deploy.py
 	docker compose --profile jobs --profile maintenance --env-file deploy/container/.env.example -f deploy/container/compose.yaml config --no-env-resolution --quiet
@@ -44,6 +45,9 @@ test-theme: theme-build
 test-ghost: lint-theme
 	$(PYTHON) tools/ghost-theme/check_ghost.py
 
+test-ghost-db:
+	$(PYTHON) tools/check_ghost_database_staging.py
+
 package:
 	$(PYTHON) -m build --no-isolation
 
@@ -55,9 +59,9 @@ test-wheel: package
 
 prepare-checks:
 	$(PYTHON) tools/ghost-theme/install_browser.py
-	docker compose --env-file deploy/ghost/.env.example -f deploy/ghost/compose.yaml pull ghost caddy
+	docker compose --env-file deploy/ghost/.env.example -f deploy/ghost/compose.yaml pull ghost caddy mysql
 
-check: lint docs test test-theme test-ghost test-wheel
+check: lint docs test test-theme test-ghost test-ghost-db test-wheel
 
 image:
 	docker build --tag "$(IMAGE)" .

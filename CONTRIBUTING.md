@@ -17,6 +17,7 @@ make docs
 make test
 make test-theme
 make test-ghost
+make test-ghost-db
 make test-wheel
 make image
 make test-image

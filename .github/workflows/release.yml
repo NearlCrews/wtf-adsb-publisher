@@ -6,8 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 concurrency:
   group: release
@@ -15,7 +14,11 @@ concurrency:
 
 jobs:
   release:
+    name: Publish release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # Create the GitHub release.
+      packages: write # Push the release image to GitHub Container Registry.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,11 +51,12 @@ jobs:
           echo "PRERELEASE=$prerelease" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/release"
           .venv/bin/python tools/release_notes.py "$GITHUB_REF_NAME" > "$RUNNER_TEMP/release/notes.md"
-      - run: npm install --global npm@12.2.3
+      - name: Install checksum-pinned npm
+        run: bash tools/install_ci_npm.sh
       - run: npm ci
       - run: npm --prefix tools/ghost-theme ci
       # Chromium system libraries (Playwright calls sudo); make prepare-checks then
-      # fetches Chrome for Testing and pulls the pinned Ghost and Caddy images.
+      # fetches Chrome for Testing and pulls the pinned Ghost, Caddy, and MySQL images.
       - run: tools/ghost-theme/node_modules/.bin/playwright install-deps chromium
       - run: make prepare-checks
       - run: make check

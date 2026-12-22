@@ -12,6 +12,7 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -54,6 +55,7 @@ MAX_ENCODED_JSON_DEPTH = 3
 QUERY_COLUMNS = 50
 QUERY_TIMEOUT = 900
 MARKER = ".ghost-privacy-restore.json"
+STAGE_MARKER = ".ghost-privacy-stage.json"
 LOCK = ".ghost-privacy-restore.lock"
 NAME = re.compile(r"[A-Za-z0-9_]{1,64}\Z")
 MYSQL_COMMAND = (
@@ -266,17 +268,9 @@ def _scan(mysql, terms, identifiers):
     }
 
 
-def assess(backup, case, assessment, ownership, destination):
-    backup, case, assessment, ownership, destination = (
-        Path(path).absolute() for path in (backup, case, assessment, ownership, destination)
-    )
-    inputs = (backup, case, assessment, ownership)
-    for path in inputs:
-        stage_privacy_producer._private_file(path)
-    before = {path: stage_privacy_ledger._signature(path) for path in inputs}
+def _scope(case, assessment, ownership):
+    """Validate the case-bound ownership and derive the identifiers to inspect."""
     event_ids, terms = stage_privacy_inbox._case(case)
-    for path in inputs:
-        stage_privacy_producer._destination(path, destination, terms)
     saved = stage_privacy_publisher._read_json(assessment)
     if (
         not isinstance(saved, dict)
@@ -299,7 +293,8 @@ def assess(backup, case, assessment, ownership, destination):
         or not isinstance(hints["records"], list)
     ):
         raise StageError("Ghost ownership is invalid")
-    identifiers, sensitive_ids = set(event_ids), set(event_ids)
+    identifiers, sensitive_ids, owners, tags = set(event_ids), set(event_ids), {}, set()
+    missing_id, short_slug = False, False
     for record in hints["records"]:
         if not isinstance(record, dict) or set(record) != {"record_id", "owner_tag", "claims"}:
             raise StageError("Ghost ownership is invalid")
@@ -307,6 +302,7 @@ def assess(backup, case, assessment, ownership, destination):
         if record["owner_tag"] != autopilot.owner_tag(record_id) or not isinstance(record["claims"], list):
             raise StageError("Ghost ownership is invalid")
         identifiers.update((record_id, record["owner_tag"]))
+        tags.add(record["owner_tag"])
         sensitive_ids.add(record_id)
         if len(identifiers) > MAX_IDENTIFIERS:
             raise StageError("Ghost database identifier limit exceeded")
@@ -324,10 +320,15 @@ def assess(backup, case, assessment, ownership, destination):
             slug = path.strip("/").split("/")[-1]
             if len(slug) >= 4:
                 identifiers.add(slug)
+            else:
+                short_slug = True
             if claim["ghost_id"] is not None:
                 ghost_id = public_events.ghost_post_id(claim["ghost_id"])
                 identifiers.add(ghost_id)
                 sensitive_ids.add(ghost_id)
+                owners.setdefault(ghost_id, set()).add(record_id)
+            else:
+                missing_id = True
             if len(identifiers) > MAX_IDENTIFIERS:
                 raise StageError("Ghost database identifier limit exceeded")
     for candidate in saved["candidates"]:
@@ -338,18 +339,45 @@ def assess(backup, case, assessment, ownership, destination):
         sensitive_ids.add(ghost_id)
         if len(identifiers) > MAX_IDENTIFIERS:
             raise StageError("Ghost database identifier limit exceeded")
-    if any(value.lower() in str(destination).lower() for value in sensitive_ids):
+    return {
+        "terms": terms,
+        "identifiers": sorted(identifiers),
+        "sensitive_ids": sensitive_ids,
+        "post_owners": owners,
+        "owner_tags": tags,
+        "missing_id": missing_id,
+        "short_slug": short_slug,
+        "assessment": saved,
+    }
+
+
+def assess(backup, case, assessment, ownership, destination):
+    backup, case, assessment, ownership, destination = (
+        Path(path).absolute() for path in (backup, case, assessment, ownership, destination)
+    )
+    inputs = (backup, case, assessment, ownership)
+    for path in inputs:
+        stage_privacy_producer._private_file(path)
+    before = {path: stage_privacy_ledger._signature(path) for path in inputs}
+    scope = _scope(case, assessment, ownership)
+    terms, identifiers, saved = scope["terms"], scope["identifiers"], scope["assessment"]
+    for path in inputs:
+        stage_privacy_producer._destination(path, destination, terms)
+    if any(value.lower() in str(destination).lower() for value in scope["sensitive_ids"]):
         raise StageError("Destination path contains a selected identifier")
     if any(stage_privacy_ledger._signature(path) != signature for path, signature in before.items()):
         raise StageError("A Ghost assessment input changed")
     marker = destination.parent / MARKER
     with stage_privacy_publisher._file_lock(destination.parent / LOCK):
+        stage_marker = destination.parent / STAGE_MARKER
+        if stage_marker.exists() or stage_marker.is_symlink():
+            raise StageError("An interrupted Ghost staging workspace needs cleanup")
 
         def inspect(mysql, ghost):
             restore_ghost_backup._command(["docker", "stop", "--time", "60", ghost], timeout=120)
             for _ in _query(mysql, "SET GLOBAL event_scheduler=OFF"):
                 raise StageError("Unexpected event scheduler response")
-            return _scan(mysql, terms, sorted(identifiers))
+            return _scan(mysql, terms, identifiers)
 
         backup_digest = stage_privacy_replacement._digest(backup)
         result = restore_ghost_backup.restore(
@@ -390,6 +418,22 @@ def assess(backup, case, assessment, ownership, destination):
     }
 
 
+def cleanup_stage(parent):
+    """Remove only the private staging workspace named by its validated marker."""
+    marker = Path(parent) / STAGE_MARKER
+    if not marker.exists() and not marker.is_symlink():
+        return False
+    _, work = restore_ghost_backup._checked_marker(marker, parent)
+    if work.exists() or work.is_symlink():
+        if work.is_symlink() or not work.is_dir():
+            raise StageError("Invalid Ghost staging workspace")
+        shutil.rmtree(work)
+        restore_ghost_backup.jobs.sync_directory(work.parent)
+    marker.unlink()
+    restore_ghost_backup.jobs.sync_directory(marker.parent)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -412,7 +456,8 @@ def main():
         stage_privacy_publisher._private_directory(parent)
         with stage_privacy_publisher._file_lock(parent / LOCK):
             removed = restore_ghost_backup.cleanup(parent / MARKER, parent)
-        print(json.dumps({"cleaned": removed}))
+            removed_stage = cleanup_stage(parent)
+        print(json.dumps({"cleaned": removed or removed_stage}))
 
 
 if __name__ == "__main__":

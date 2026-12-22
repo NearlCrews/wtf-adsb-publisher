@@ -19,6 +19,7 @@ from tools import website_backup
 MYSQL = "mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b"
 GHOST = "ghost:6-alpine@sha256:da2b390ea846189117828a85531ce9720ae25823e179815c1e2dbe6241945ceb"
 LABEL = "org.wtf-adsb.restore-drill"
+HELD_SQL_MARKER = b"-- WTF ADS-B held privacy staging v1\n"
 
 
 def _allowed_roots(value):
@@ -173,10 +174,14 @@ def _import_sql(archive_path, container):
         tarfile.open(archive_path, "r:") as bundle,
         gzip.GzipFile(fileobj=bundle.extractfile("ghost.sql.gz")) as sql,
     ):
+        prefix = sql.read(len(HELD_SQL_MARKER))
+        if prefix == HELD_SQL_MARKER:
+            raise ValueError("Held Ghost privacy data cannot be restored directly")
         process = subprocess.Popen(
             arguments, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         try:
+            process.stdin.write(prefix)
             shutil.copyfileobj(sql, process.stdin, length=1024 * 1024)
             process.stdin.close()
             if process.wait(timeout=600) != 0:
@@ -188,7 +193,7 @@ def _import_sql(archive_path, container):
             raise
 
 
-def restore(archive_path, marker, backup_root, *, allowed_root, inspect=None):
+def restore(archive_path, marker, backup_root, *, allowed_root, prepare=None, inspect=None):
     """Import the database and content, then start Ghost without external networking."""
     archive_path, backup_root = Path(archive_path), Path(backup_root)
     if (
@@ -243,6 +248,7 @@ def restore(archive_path, marker, backup_root, *, allowed_root, inspect=None):
                 "-v",
                 f"{work / 'password'}:/run/restore-password:ro",
                 MYSQL,
+                "--event-scheduler=OFF",
             ]
         )
         mysql_shell = 'MYSQL_PWD="$(cat /run/restore-password)"; export MYSQL_PWD; exec mysqladmin --host=127.0.0.1 --user=root ping --silent'
@@ -255,6 +261,7 @@ def restore(archive_path, marker, backup_root, *, allowed_root, inspect=None):
         values = _command(["docker", "exec", "-u", "0", mysql, "sh", "-eu", "-c", query]).decode().split()
         if len(values) != 2 or any(not value.isdecimal() for value in values) or int(values[0]) < 1:
             raise ValueError("Restored Ghost database failed its checks")
+        prepared = prepare(mysql) if prepare is not None else None
         _command(
             [
                 "docker",
@@ -279,6 +286,8 @@ def restore(archive_path, marker, backup_root, *, allowed_root, inspect=None):
             ["docker", "exec", ghost, "node", "-e", probe], "Restored Ghost did not become ready", timeout=300
         )
         result = {"tables": int(values[0]), "published_posts": int(values[1])}
+        if prepare is not None:
+            result["preparation"] = prepared
         if inspect is not None:
             result["inspection"] = inspect(mysql, ghost)
         if website_backup.digest(archive_path) != original:

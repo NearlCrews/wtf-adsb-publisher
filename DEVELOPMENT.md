@@ -29,13 +29,13 @@ UV_OFFLINE=1 make check
 
 The two `npm ci` commands install the root lint tools and the theme tools.
 `make prepare-checks` downloads the checksum-pinned Chrome for Testing build of
-Chromium and pulls the pinned Ghost and Caddy test images.
+Chromium and pulls the pinned Ghost, Caddy, and MySQL test images.
 
 ## Run the checks
 
 `make check` runs Python, configuration, and asset lint; documentation links;
 evidence and publication tests; theme builds with GScan, replay, and browser
-accessibility checks; the offline Ghost privacy check; and source and wheel
+accessibility checks; offline Ghost and MySQL privacy checks; and source and wheel
 builds with an installed-wheel smoke test. It needs Docker, ShellCheck, Node 26,
 and the Chromium build from `make prepare-checks`, but no engine checkout,
 receiver, Ghost credentials, or OpenAI key. Tests use synthetic evidence and
@@ -43,8 +43,8 @@ mocked paid providers, and they never spend AI credits. The Ghost audit runs
 with container networking disabled, and no production stack is started.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) lists the focused targets, such as
-`make lint-python`, `make docs`, `make test`, `make test-theme`, and
-`make test-ghost`.
+`make lint-python`, `make docs`, `make test`, `make test-theme`,
+`make test-ghost`, and `make test-ghost-db`.
 
 ## Build and check the image
 

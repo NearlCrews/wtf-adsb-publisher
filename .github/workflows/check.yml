@@ -8,8 +8,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
+    name: Verify publisher
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,11 +33,12 @@ jobs:
       - run: uv python install 3.15
       - run: echo "UV_PYTHON=3.15" >> "$GITHUB_ENV"
       - run: uv sync --locked --extra dev
-      - run: npm install --global npm@12.2.3
+      - name: Install checksum-pinned npm
+        run: bash tools/install_ci_npm.sh
       - run: npm ci
       - run: npm --prefix tools/ghost-theme ci
       # Chromium system libraries (Playwright calls sudo); make prepare-checks then
-      # fetches Chrome for Testing and pulls the pinned Ghost and Caddy images.
+      # fetches Chrome for Testing and pulls the pinned Ghost, Caddy, and MySQL images.
       - run: tools/ghost-theme/node_modules/.bin/playwright install-deps chromium
       - run: make prepare-checks
       - run: make check

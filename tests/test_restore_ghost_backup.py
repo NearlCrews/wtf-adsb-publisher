@@ -114,6 +114,32 @@ class GhostRestoreTests(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         self.assertFalse(list(self.backup_root.iterdir()))
 
+    def test_preparation_runs_before_ghost_starts_with_scheduler_disabled(self):
+        path = ghost_archive(self.root)
+        commands = []
+
+        def command(args, **_kwargs):
+            commands.append(args)
+            return b"98\n2\n" if "SELECT COUNT" in args[-1] else b""
+
+        def prepare(mysql):
+            self.assertTrue(mysql.endswith("-mysql"))
+            self.assertFalse(any(restore.GHOST in args for args in commands))
+            return {"prepared": True}
+
+        with (
+            patch.object(restore, "_command", side_effect=command),
+            patch.object(restore, "_wait"),
+            patch.object(restore, "_import_sql"),
+        ):
+            result = restore.restore(
+                path, self.marker, self.backup_root, allowed_root=self.root, prepare=prepare
+            )
+        self.assertEqual(result["preparation"], {"prepared": True})
+        mysql_start = next(args for args in commands if restore.MYSQL in args)
+        self.assertEqual(mysql_start[-1], "--event-scheduler=OFF")
+        self.assertFalse(self.marker.exists())
+
     def test_cleanup_failure_preserves_marker_and_workspace(self):
         value = restore._token_marker(self.marker, self.backup_root)
         work = Path(value["workdir"])
@@ -154,6 +180,14 @@ class GhostRestoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsafe"):
             restore._extract_content(path, self.backup_root)
         self.assertFalse((self.root / "outside").exists())
+
+    def test_held_sql_is_refused_before_mysql_is_started(self):
+        path = self.root / "held.tar"
+        write_tar(path, [("ghost.sql.gz", gzip.compress(restore.HELD_SQL_MARKER + b"held"))])
+        with patch.object(restore.subprocess, "Popen") as process:
+            with self.assertRaisesRegex(ValueError, "cannot be restored directly"):
+                restore._import_sql(path, "isolated-mysql")
+        process.assert_not_called()
 
 
 if __name__ == "__main__":

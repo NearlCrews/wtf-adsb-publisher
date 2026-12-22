@@ -578,6 +578,35 @@ parent:
 .venv/bin/python tools/assess_privacy_ghost_database.py cleanup --parent /private/database-assessments
 ```
 
+## Stage an offline Ghost database after post removal
+
+`tools/stage_privacy_ghost_database.py` can prepare a held SQL export from the
+same backup assessed above, once every selected post is absent from that
+backup. It requires a revision-inclusive Ghost assessment, unambiguous ownership
+IDs, and the matching database assessment:
+
+```sh
+.venv/bin/python tools/stage_privacy_ghost_database.py --backup /private/backup/ghost.tar --case /private/case/case.json --assessment /private/assessments/case-001/assessment.json --ownership /private/bundles/case-001/ghost-ownership.json --database-assessment /private/database-assessments/case-001/assessment.json --destination /private/ghost-staging/case-001
+```
+
+In an isolated restore, the tool refuses present posts, ambiguous claims,
+shared ownership tags, and unsupported database triggers or foreign keys. It
+removes matching post and tag activity records, orphaned post revisions, and
+unused case-owned tags. It then scans the database for selected identifiers and
+terms, exports a private SQL dump, and restores that dump again in isolation.
+The output contains only a guarded `ghost.sql.gz` and a **sensitive** held
+receipt. The SQL begins with a refusal statement to prevent ordinary direct
+imports; the isolated rehearsal uses a temporary copy without that guard. The
+source backup and the live site are unchanged. A failed scan or restore leaves
+no published staged directory. Use the cleanup command above with the staging
+destination's parent after an interrupted run.
+
+This is a held database component, not an activation procedure or complete
+erasure. It does not delete live posts, update media or static releases, remove
+prior backups, reconcile other consumers, or prove that external copies are
+gone. It also cannot detect every encoding or reference in a database value.
+Keep it private and do not install it independently of a coordinated recovery.
+
 ## Offline local feed retention
 
 `tools/compact_local_feed.py` is an operator-run coordinator for an engine and
