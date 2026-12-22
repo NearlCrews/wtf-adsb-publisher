@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
@@ -46,6 +47,11 @@ def _state(db):
     health = wire.validate_health(json.loads(health))
     if not health["ready"] or not health["complete"]:
         raise ValueError("Inbox must have a complete imported prefix")
+    if db.execute(
+        "SELECT 1 FROM feed_observations WHERE active=0 AND reason_code='privacy_removal' "
+        "AND quarantined!=0 LIMIT 1"
+    ).fetchone():
+        raise ValueError("Inbox has an unresolved privacy retraction conflict")
     count, first, last = db.execute(
         "SELECT COUNT(*),MIN(sequence),MAX(sequence) FROM feed_changes"
     ).fetchone()
@@ -163,27 +169,43 @@ def inspect(directory, feed):
 
 
 def restore(directory, feed, database, *, allow_synthetic=False):
-    """Restore a trusted checkpoint to a new inbox, never over an existing one."""
+    """Restore to a new, incomplete inbox that must catch up before publication."""
     database = Path(database)
     with ingest.inbox_lock(database):
+        if database.exists() or database.is_symlink():
+            raise FileExistsError("Restore destination already exists")
         receipt = inspect(directory, feed)
         if receipt["synthetic"] and not allow_synthetic:
             raise ValueError("Synthetic checkpoint is not enabled")
-        descriptor = os.open(database, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        descriptor, temporary = tempfile.mkstemp(prefix=".inbox-restore-", dir=database.parent)
         os.close(descriptor)
-        source_path = Path(directory) / "inbox.sqlite3"
-        with (
-            closing(_database(source_path, checkpoint=True)) as source,
-            closing(sqlite3.connect(database)) as target,
-        ):
-            source.backup(target)
-            target.execute("PRAGMA journal_mode=DELETE")
-            state = _state(target)
-        if (
-            any(receipt[key] != value for key, value in state.items())
-            or _digest(source_path) != receipt["sha256"]
-        ):
-            raise ValueError("Checkpoint changed during restore; preserve the destination for inspection")
-        _sync(database)
-        _sync(database.parent)
-        return receipt
+        temporary = Path(temporary)
+        try:
+            source_path = Path(directory) / "inbox.sqlite3"
+            with (
+                closing(_database(source_path, checkpoint=True)) as source,
+                closing(sqlite3.connect(temporary)) as target,
+            ):
+                source.backup(target)
+                target.execute("PRAGMA journal_mode=DELETE")
+                state = _state(target)
+                if (
+                    any(receipt[key] != value for key, value in state.items())
+                    or _digest(source_path) != receipt["sha256"]
+                ):
+                    raise ValueError("Checkpoint changed during restore")
+                health = json.loads(
+                    target.execute("SELECT health FROM feed_stream WHERE singleton=1").fetchone()[0]
+                )
+                health.update(ready=False, complete=False)
+                target.execute(
+                    "UPDATE feed_stream SET health=? WHERE singleton=1", (wire.canonical(health).decode(),)
+                )
+                target.commit()
+            _sync(temporary)
+            os.link(temporary, database, follow_symlinks=False)
+            _sync(database.parent)
+            return receipt
+        finally:
+            temporary.unlink(missing_ok=True)
+            _sync(database.parent)

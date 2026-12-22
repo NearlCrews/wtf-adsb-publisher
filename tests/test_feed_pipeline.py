@@ -223,6 +223,21 @@ class FeedPipelineTests(unittest.TestCase):
         self.assertFalse(snapshot["events"])
         self.assertEqual(self.ledger["records"][0]["state"], "withdrawn")
 
+    def test_privacy_retraction_withdraws_an_article_while_feed_is_held(self):
+        state = feed(candidate(3))
+        choices = autopilot.collect_state(state, STAMP, ledger=self.ledger)
+        autopilot.stage(self.ledger, choices, at=NOW)
+        self.publish()
+        event_id = state["observations"][0]["event_id"]
+        state["observations"] = []
+        state["retractions"] = [{"event_id": event_id, "reason_code": "privacy_removal"}]
+        state["health"].update(ready=False, complete=False)
+        state["quarantined"] = 1
+        autopilot.collect_state(state, STAMP, ledger=self.ledger)
+        snapshot, _ = self.publish()
+        self.assertFalse(snapshot["events"])
+        self.assertEqual(self.ledger["records"][0]["state"], "withdrawn")
+
     def test_superseded_group_rebinds_surviving_finding_before_withdrawing_parent(self):
         state = feed(candidate(3))
         autopilot.stage(self.ledger, autopilot.collect_state(state, STAMP, ledger=self.ledger), at=NOW)

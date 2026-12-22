@@ -125,6 +125,15 @@ wtf-adsb-publisher restore-inbox --checkpoint /private/checkpoints/inbox-001 --f
 wtf-adsb-publisher ingest --feed /private/feed --database /private/recovery/inbox.sqlite3
 ```
 
+The restored inbox starts with readiness and completeness disabled, even when
+the checkpoint was healthy. It becomes ready only after a successful import
+checks and catches up with the current feed. The destination is published only
+after that initial hold is durable. An old or rolled-back feed can still omit
+newer retractions; independently verify its current head before restoring service.
+This does not remove private evidence from the restored file or older backups.
+An interrupted restore can leave a private `.inbox-restore-*` staging file;
+include it when inventorying retained copies.
+
 The feed must have the same stream and generation, and its retained range must
 reach the checkpoint cursor without a gap. A synthetic checkpoint requires
 `--allow-synthetic` on both commands, for offline tests only. Recovery refuses
@@ -162,6 +171,23 @@ credentials, and any state not supplied as an extra directory. This bundle does
 not establish that external writers are stopped, make a complete website
 backup, authenticate its receipt, or erase private data. Retain it in trusted,
 restricted storage and never restore over live state.
+
+## Privacy retraction conflicts
+
+Within one stream generation, an imported `privacy_removal` retraction remains
+a tombstone. If a later revision attempts to change that event, the publisher
+keeps the retraction, discards the later observation from its materialized
+view, advances the sequence, and holds new publishing for reconciliation. This
+also applies when both changes arrive in one batch. The hold survives reimport;
+checkpoints refuse to certify the conflicted inbox. Trusted retractions remain
+actionable while the feed is held. Older publisher versions do not enforce this
+guard, and an operator must reconcile the source and every consumer before
+changing generations or restoring older state.
+
+This guard is not erasure: original feed batches, SQLite pages and sidecars,
+publisher history, Ghost, static releases, backups, and external copies can
+still contain the evidence. The current engine does not issue online privacy
+retractions because it cannot erase those retained copies.
 
 ## Privacy exposure inventory
 

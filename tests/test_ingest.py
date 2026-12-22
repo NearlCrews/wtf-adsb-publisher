@@ -132,7 +132,9 @@ class InboxTests(FeedFixture, unittest.TestCase):
             checkpoint.restore(self.root / "checkpoint", self.feed, restored)
         self.assertFalse(restored.exists())
         checkpoint.restore(self.root / "checkpoint", self.feed, restored, allow_synthetic=True)
-        self.assertEqual(ingest.read_state(restored), expected)
+        incomplete = copy.deepcopy(expected)
+        incomplete["health"].update(ready=False, complete=False)
+        self.assertEqual(ingest.read_state(restored), incomplete)
         self.assertEqual(ingest.ingest_directory(self.feed, restored, allow_synthetic=True), live)
         with self.assertRaises(FileExistsError):
             checkpoint.restore(self.root / "checkpoint", self.feed, restored, allow_synthetic=True)
@@ -220,7 +222,22 @@ class InboxTests(FeedFixture, unittest.TestCase):
         checkpoint.create(self.database, self.feed, directory)
         restored = self.root / "retraction-restored.sqlite3"
         checkpoint.restore(directory, self.feed, restored, allow_synthetic=True)
-        self.assertEqual(ingest.read_state(restored), retracted)
+        incomplete = copy.deepcopy(retracted)
+        incomplete["health"].update(ready=False, complete=False)
+        self.assertEqual(ingest.read_state(restored), incomplete)
+        self.assertEqual(ingest.ingest_directory(self.feed, restored, allow_synthetic=True), retracted)
+
+    def test_restore_failure_does_not_publish_a_partially_restored_inbox(self):
+        self.append(self.batch)
+        self.run_import()
+        directory = self.root / "checkpoint"
+        checkpoint.create(self.database, self.feed, directory)
+        restored = self.root / "restore" / "inbox.sqlite3"
+        with patch.object(checkpoint.os, "link", side_effect=OSError("link failed")):
+            with self.assertRaisesRegex(OSError, "link failed"):
+                checkpoint.restore(directory, self.feed, restored, allow_synthetic=True)
+        self.assertFalse(restored.exists())
+        self.assertEqual(list(restored.parent.glob(".inbox-restore-*")), [])
 
     def test_duplicate_delivery_is_a_noop_and_revision_updates_same_observation(self):
         self.append(self.batch)
@@ -307,6 +324,72 @@ class InboxTests(FeedFixture, unittest.TestCase):
         state = self.run_import()
         self.assertEqual(state["observations"], [])
         self.assertEqual(state["retractions"][0]["reason_code"], "invalid_evidence")
+
+    def test_privacy_retraction_cannot_be_reactivated_in_same_batch_or_after_restore(self):
+        self.append(self.batch)
+        self.run_import()
+        checkpoint.create(self.database, self.feed, self.root / "before-privacy")
+        batch = self.revision()
+        retraction = batch["changes"][0]
+        revival = copy.deepcopy(retraction)
+        retraction.pop("observation")
+        retraction.pop("evidence_digest")
+        retraction.update(operation="retract", reason_code="privacy_removal")
+        revival.update(sequence=3, revision=3)
+        batch["changes"].append(revival)
+        batch["sequence_end"] = 3
+        self.append(batch)
+
+        state = self.run_import()
+        self.assertEqual(state["cursor"], 3)
+        self.assertEqual(state["observations"], [])
+        self.assertEqual(state["retractions"][0]["reason_code"], "privacy_removal")
+        self.assertEqual(state["quarantined"], 1)
+        self.assertFalse(state["health"]["ready"])
+        self.assertFalse(state["health"]["complete"])
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(
+                db.execute("SELECT observation,digest,active FROM feed_observations").fetchone(),
+                (None, None, 0),
+            )
+        self.assertEqual(self.run_import(), state)
+        with self.assertRaisesRegex(ValueError, "privacy retraction conflict"):
+            checkpoint.create(self.database, self.feed, self.root / "unsafe-checkpoint")
+
+        restored = self.root / "restored.sqlite3"
+        checkpoint.restore(self.root / "before-privacy", self.feed, restored, allow_synthetic=True)
+        self.assertEqual(ingest.ingest_directory(self.feed, restored, allow_synthetic=True), state)
+
+        later = self.revision()
+        later.update(sequence_start=4, sequence_end=4)
+        change = later["changes"][0]
+        change.pop("observation")
+        change.pop("evidence_digest")
+        change.update(sequence=4, revision=4, operation="retract", reason_code="invalid_evidence")
+        self.append(later)
+        state = self.run_import()
+        self.assertEqual(state["retractions"][0]["reason_code"], "privacy_removal")
+        self.assertEqual(state["retractions"][0]["revision"], 4)
+        self.assertFalse(state["health"]["ready"])
+
+    def test_nonprivacy_retraction_can_be_reactivated(self):
+        self.append(self.batch)
+        self.run_import()
+        batch = self.revision()
+        change = batch["changes"][0]
+        change.pop("observation")
+        change.pop("evidence_digest")
+        change.update(operation="retract", reason_code="invalid_evidence")
+        self.append(batch)
+        self.run_import()
+        revival = self.revision()
+        revival.update(sequence_start=3, sequence_end=3)
+        revival["changes"][0].update(sequence=3, revision=3)
+        self.append(revival)
+        state = self.run_import()
+        self.assertEqual(state["observations"][0]["revision"], 3)
+        self.assertEqual(state["retractions"], [])
+        self.assertEqual(state["quarantined"], 0)
 
     def test_generation_change_retention_gap_and_manifest_rollback_are_rejected(self):
         self.append(self.batch)

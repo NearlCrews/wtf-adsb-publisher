@@ -98,6 +98,16 @@ def _apply(db, batch, approved):
             raise ValueError("Observation revision is repeated, missing, or out of order")
         if not previous and revision != 1:
             raise ValueError("Initial observation revision must be one")
+        if previous and previous["reason_code"] == "privacy_removal":
+            # Do not copy later evidence or let a later retraction weaken this
+            # tombstone. Preserve sequence continuity, but hold publication
+            # until the conflicting producer is reconciled explicitly.
+            db.execute(
+                "UPDATE feed_observations SET revision=?,quarantined=1 WHERE event_id=?",
+                (revision, change["event_id"]),
+            )
+            db.execute("INSERT INTO feed_changes VALUES (?,?)", (change["sequence"], wire.digest(change)))
+            continue
         if change["operation"] == "upsert":
             payload = change["observation"]
             quarantine = _unknown_extensions(batch, payload, approved)
@@ -299,7 +309,7 @@ def read_state(database):
         ):
             if record["quarantined"]:
                 quarantine += 1
-            elif record["active"]:
+            if record["active"] and not record["quarantined"]:
                 observations.append(
                     {
                         "event_id": record["event_id"],
@@ -307,7 +317,7 @@ def read_state(database):
                         "observation": json.loads(record["observation"]),
                     }
                 )
-            else:
+            elif not record["active"]:
                 retractions.append(
                     {
                         "event_id": record["event_id"],
