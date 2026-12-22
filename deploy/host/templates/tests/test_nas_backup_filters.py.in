@@ -1,0 +1,323 @@
+"""The host mirror skips duplicate drills without deleting existing copies."""
+
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPT = Path("@@HOST_ROOT@@/scripts/wtf_adsb_nas_backup_filters.py")
+loader = importlib.machinery.SourceFileLoader("nas_backup_filters", str(SCRIPT))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+filters = importlib.util.module_from_spec(spec)
+loader.exec_module(filters)
+
+
+class BackupFilterTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="nas-filter-test-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.host = root / "source/opt/docker-compose/adsb"
+        self.host.mkdir(parents=True)
+        self.destination = root / "destination"
+        self.destination.mkdir()
+        self.remote = self.destination / self.host.relative_to("/")
+
+    def snapshot(self, parent, stamp):
+        root = self.host / parent / ("wtf-adsb-coordinated-" + stamp)
+        trees = {}
+        for name in ("engine", "feed", "publisher", "checkpoint"):
+            path = root / "local" / name / "source"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+            trees[name] = {
+                "source": {
+                    "mode": stat.S_IMODE(path.stat().st_mode),
+                    "directory": False,
+                    "size": path.stat().st_size,
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+            }
+        (root / "local/backup.json").write_text(
+            json.dumps(
+                {
+                    "schema": "wtf-adsb.offline-local-backup",
+                    "version": 1,
+                    "inbox": "x",
+                    "output": "x",
+                    "state": {},
+                    "trees": trees,
+                }
+            )
+        )
+        shutil.copytree(root / "local", root / "local-restore-drill")
+        site = root / "site-restore-drill/site"
+        site.mkdir(parents=True)
+        site.parent.chmod(0o700)
+        (site / "index.html").write_text("site homepage")
+        with tarfile.open(root / "site.tar", "w") as archive:
+            archive.add(site, arcname="site")
+        (root / "bundle.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "local": {},
+                    "website": {"site_sha256": hashlib.sha256((root / "site.tar").read_bytes()).hexdigest()},
+                    "images": {},
+                    "image_restore": {"images": 1},
+                    "ghost_restore": {"tables": 1},
+                }
+            )
+        )
+        return root
+
+    def mirror(self):
+        result = subprocess.run(
+            [
+                "rsync",
+                "-rlptH",
+                "--relative",
+                "--delete",
+                "--delete-excluded",
+                *filters.filters(self.host),
+                str(self.host),
+                str(self.destination) + "/",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_primary_is_copied_and_existing_drills_are_preserved(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        remote = self.remote / root.relative_to(self.host)
+        for name in ("local-restore-drill/copy", "local-restore-drill/older", "site-restore-drill/copy"):
+            path = remote / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("prior copy")
+        (remote / "unrelated-obsolete").write_text("normal mirror deletion")
+        self.mirror()
+        self.assertEqual((remote / "local/engine/source").read_text(), "engine")
+        self.assertEqual((remote / "site.tar").read_bytes(), (root / "site.tar").read_bytes())
+        self.assertEqual((remote / "local-restore-drill/copy").read_text(), "prior copy")
+        self.assertEqual((remote / "local-restore-drill/older").read_text(), "prior copy")
+        self.assertEqual((remote / "site-restore-drill/copy").read_text(), "prior copy")
+        self.assertFalse((remote / "unrelated-obsolete").exists())
+
+    def test_new_drills_are_omitted_for_both_backup_parents(self):
+        for parent, stamp in (("manual-backups", "20261222T172858Z"), ("backups", "20261223T010000Z")):
+            root = self.snapshot(parent, stamp)
+            remote = self.remote / root.relative_to(self.host)
+            self.mirror()
+            self.assertTrue((remote / "local/engine/source").is_file())
+            self.assertTrue((remote / "site.tar").is_file())
+            self.assertFalse((remote / "local-restore-drill").exists())
+            self.assertFalse((remote / "site-restore-drill").exists())
+
+    def test_pruned_snapshot_does_not_leave_protected_orphans(self):
+        root = self.snapshot("backups", "20261222T172858Z")
+        remote = self.remote / root.relative_to(self.host)
+        (remote / "local-restore-drill").mkdir(parents=True)
+        (remote / "local-restore-drill/copy").write_text("prior copy")
+        self.mirror()
+        self.assertTrue((remote / "local-restore-drill/copy").exists())
+        shutil.rmtree(root)
+        self.mirror()
+        self.assertFalse(remote.exists())
+
+    def test_invalid_name_and_symlink_are_not_filtered(self):
+        parent = self.host / "manual-backups"
+        parent.mkdir()
+        (parent / "wtf-adsb-coordinated-not-a-stamp").mkdir()
+        (parent / "wtf-adsb-coordinated-20261222T172858Z").symlink_to(self.host)
+        self.assertEqual(filters.filters(self.host), [])
+
+    def test_incomplete_or_invalid_receipt_keeps_drills_in_host_backup(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        for content in ("{}", '{"version": true}', "not-json"):
+            with self.subTest(content=content):
+                (root / "bundle.json").write_text(content)
+                self.assertEqual(filters.filters(self.host), [])
+        self.mirror()
+        remote = self.remote / root.relative_to(self.host)
+        self.assertTrue((remote / "local-restore-drill/engine/source").is_file())
+        self.assertTrue((remote / "site-restore-drill/site/index.html").is_file())
+
+    def test_changed_primary_or_site_archive_keeps_drills_in_host_backup(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        primary = root / "local/engine/source"
+        primary.write_text("broken")
+        self.assertEqual(filters.filters(self.host), [])
+        primary.write_text("engine")
+        site = root / "site.tar"
+        data = bytearray(site.read_bytes())
+        data[-1] ^= 1
+        site.write_bytes(data)
+        self.assertEqual(filters.filters(self.host), [])
+        self.mirror()
+        remote = self.remote / root.relative_to(self.host)
+        self.assertTrue((remote / "local-restore-drill/engine/source").is_file())
+        self.assertTrue((remote / "site-restore-drill/site/index.html").is_file())
+
+    def test_changed_or_extra_drill_data_keeps_drills_in_host_backup(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        local = root / "local-restore-drill/engine/source"
+        local.write_text("broken")
+        self.assertEqual(filters.filters(self.host), [])
+        local.write_text("engine")
+        source = root / "local/engine/source"
+        os.utime(local, ns=(local.stat().st_atime_ns, source.stat().st_mtime_ns))
+        site = root / "site-restore-drill/site/index.html"
+        site_time = site.stat().st_mtime_ns
+        site.write_text("changed page!")
+        self.assertEqual(filters.filters(self.host), [])
+        site.write_text("site homepage")
+        os.utime(site, ns=(site.stat().st_atime_ns, site_time))
+        directory_time = site.parent.stat().st_mtime_ns
+        extra = root / "site-restore-drill/site/extra"
+        extra.write_text("unique data")
+        os.utime(site.parent, ns=(site.parent.stat().st_atime_ns, directory_time))
+        self.assertEqual(filters.filters(self.host), [])
+        self.mirror()
+        remote = self.remote / root.relative_to(self.host)
+        self.assertTrue((remote / "site-restore-drill/site/extra").is_file())
+
+    def test_changed_drill_timestamp_keeps_drills_in_host_backup(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        path = root / "local-restore-drill/engine/source"
+        info = path.stat()
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+        self.assertEqual(filters.filters(self.host), [])
+
+    def test_changed_site_timestamp_keeps_drills_in_host_backup(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        path = root / "site-restore-drill/site/index.html"
+        info = path.stat()
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+        self.assertEqual(filters.filters(self.host), [])
+
+    def test_hard_linked_drill_file_keeps_drills_in_host_backup(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        os.link(root / "local-restore-drill/engine/source", self.host / "external-link")
+        self.assertEqual(filters.filters(self.host), [])
+
+    def test_separately_valid_but_different_local_drill_is_not_skipped(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        drill = root / "local-restore-drill"
+        data = drill / "engine/source"
+        data.write_text("unique")
+        receipt_path = drill / "backup.json"
+        receipt = json.loads(receipt_path.read_text())
+        entry = receipt["trees"]["engine"]["source"]
+        entry["size"] = data.stat().st_size
+        entry["sha256"] = hashlib.sha256(data.read_bytes()).hexdigest()
+        receipt_path.write_text(json.dumps(receipt))
+        self.assertEqual(filters.filters(self.host), [])
+
+    def test_unsafe_site_archive_is_not_used_to_skip_a_drill(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        archive_path = root / "site.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            entry = tarfile.TarInfo("site/../outside")
+            entry.size = 1
+            archive.addfile(entry, io.BytesIO(b"x"))
+        bundle = root / "bundle.json"
+        receipt = json.loads(bundle.read_text())
+        receipt["website"]["site_sha256"] = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+        bundle.write_text(json.dumps(receipt))
+        self.assertEqual(filters.filters(self.host), [])
+
+    def test_nonfinite_site_timestamp_is_not_accepted(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        archive_path = root / "site.tar"
+        site = root / "site-restore-drill/site"
+        content = (site / "index.html").read_bytes()
+        with tarfile.open(archive_path, "w") as archive:
+            archive.add(site, arcname="site", recursive=False)
+            entry = archive.gettarinfo(str(site / "index.html"), arcname="site/index.html")
+            entry.pax_headers["mtime"] = "nan"
+            archive.addfile(entry, io.BytesIO(content))
+        bundle = root / "bundle.json"
+        receipt = json.loads(bundle.read_text())
+        receipt["website"]["site_sha256"] = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+        bundle.write_text(json.dumps(receipt))
+        self.assertEqual(filters.filters(self.host), [])
+
+    def test_linked_file_or_verification_limit_keeps_drills(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        with patch.object(filters, "MAX_FILES", 1):
+            self.assertEqual(filters.filters(self.host), [])
+        primary = root / "local/engine/source"
+        primary.unlink()
+        primary.symlink_to(root / "site.tar")
+        self.assertEqual(filters.filters(self.host), [])
+
+    def test_missing_or_extra_primary_file_keeps_drills(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        extra = root / "local/engine/unexpected"
+        extra.write_text("extra")
+        self.assertEqual(filters.filters(self.host), [])
+        extra.unlink()
+        (root / "local/feed/source").unlink()
+        self.assertEqual(filters.filters(self.host), [])
+
+    def test_malformed_inventory_types_keep_drills(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        receipt = root / "local/backup.json"
+        value = json.loads(receipt.read_text())
+        value["trees"]["engine"]["source"]["directory"] = 0
+        receipt.write_text(json.dumps(value))
+        self.assertEqual(filters.filters(self.host), [])
+
+    def test_linked_or_oversized_receipt_keeps_drills(self):
+        root = self.snapshot("manual-backups", "20261222T172858Z")
+        with patch.object(filters, "MAX_RECEIPT_BYTES", 1):
+            self.assertEqual(filters.filters(self.host), [])
+        receipt = root / "bundle.json"
+        receipt.unlink()
+        receipt.symlink_to(root / "site.tar")
+        self.assertEqual(filters.filters(self.host), [])
+
+    def test_snapshot_limit_fails_without_returning_partial_rules(self):
+        self.snapshot("manual-backups", "20261222T172858Z")
+        self.snapshot("backups", "20261223T010000Z")
+        with patch.object(filters, "MAX_SNAPSHOTS", 1), self.assertRaisesRegex(ValueError, "Too many"):
+            filters.filters(self.host)
+
+    def test_verification_is_bounded_and_older_snapshots_copy_normally(self):
+        oldest = self.snapshot("manual-backups", "20261221T010000Z")
+        middle = self.snapshot("manual-backups", "20261222T010000Z")
+        newest = self.snapshot("backups", "20261223T010000Z")
+        with patch.object(filters, "MAX_VERIFIED_SNAPSHOTS", 2):
+            values = filters.filters(self.host)
+            self.assertEqual(len(values), 8)
+            self.mirror()
+        self.assertTrue(
+            (self.remote / oldest.relative_to(self.host) / "local-restore-drill/engine/source").is_file()
+        )
+        for root in (middle, newest):
+            self.assertFalse((self.remote / root.relative_to(self.host) / "local-restore-drill").exists())
+
+    def test_protect_rules_are_all_emitted_before_exclusions(self):
+        self.snapshot("manual-backups", "20261222T172858Z")
+        self.snapshot("backups", "20261223T010000Z")
+        values = filters.filters(self.host)
+        self.assertEqual(len(values), 8)
+        self.assertTrue(all(value.startswith("--filter=P ") for value in values[:4]))
+        self.assertTrue(all(value.startswith("--filter=- ") for value in values[4:]))
+
+
+if __name__ == "__main__":
+    unittest.main()

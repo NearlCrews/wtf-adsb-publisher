@@ -1,0 +1,40 @@
+--- a/ear-nas-backup
++++ b/ear-nas-backup
+@@ -54,0 +55,34 @@
++# The optional root-owned ADS-B helper returns NUL-delimited rsync filters.
++# On failure, keep the previous full-copy behavior rather than using partial rules.
++adsb_filters=()
++if [[ -x /usr/local/sbin/wtf-adsb-nas-backup-filters ]]; then
++  filter_file=$(mktemp "$STATE/.adsb-filters.XXXXXX") || exit 1
++  if /usr/local/sbin/wtf-adsb-nas-backup-filters > "$filter_file" &&
++    mapfile -d '' -t adsb_filters < "$filter_file"; then
++    valid_filters=1
++    count=${#adsb_filters[@]}
++    if ((count % 4 != 0)); then
++      valid_filters=0
++    else
++      pattern_re='^/opt/docker-compose/adsb/(manual-backups|backups)/wtf-adsb-coordinated-[0-9]{8}T[0-9]{6}Z/(local-restore-drill|site-restore-drill)/\*\*\*$'
++      for ((i = 0; i < count / 2; i++)); do
++        rule=${adsb_filters[i]}
++        pattern=${rule#'--filter=P '}
++        if [[ "$rule" != '--filter=P '* || ! "$pattern" =~ $pattern_re ||
++          "${adsb_filters[i + count / 2]}" != "--filter=- $pattern" ]]; then
++          valid_filters=0
++          break
++        fi
++      done
++    fi
++    if ((valid_filters == 0)); then
++      adsb_filters=()
++      printf 'Invalid ADS-B backup filters; copying all files\n' >&2
++    fi
++  else
++    adsb_filters=()
++    printf 'ADS-B backup filters unavailable; copying all files\n' >&2
++  fi
++  unlink "$filter_file" || exit 1
++fi
++
+@@ -57 +91 @@
+-rsync "${dry[@]}" -rlptH --relative --one-file-system \
++rsync "${dry[@]}" "${adsb_filters[@]}" -rlptH --relative --one-file-system \

@@ -85,6 +85,30 @@ the actual installer. The rendered observer adds a metric and uses its existing
 local notification path when either optional service fails or its status cannot
 be read. Configure a separately verified alert channel for unattended hosts.
 
+### Avoid copying duplicate restore drills
+
+The optional `wtf_adsb_nas_backup_filters.py` helper examines up to the four
+newest coordinated backup directories. It rechecks their primary local trees
+and static-site archives against their receipts, and verifies that both restore
+drills still match the primary data. For
+bundles that pass, it emits rsync rules that omit the two reproduced restore
+drill directories while protecting any copies already on the mirror. The
+primary bundle, archives, and receipt continue to be copied. When a snapshot is
+removed locally, these rules no longer protect its old mirror directory, so the
+host mirror's existing retention behavior still applies. Incomplete, changed,
+or oversized bundles keep the normal full-copy behavior. Verification is
+limited to 100,000 entries and 16 GiB for each local tree and each local drill,
+plus a 2 GiB site archive and drill. Older bundles outside the four-bundle
+limit are copied normally.
+
+The [host backup patch](../deploy/host/nas-host-backup-filters.patch) shows how
+this host invokes the root-owned helper and falls back to copying everything if
+the helper fails. Install the rendered helper at
+`/usr/local/sbin/wtf-adsb-nas-backup-filters` and adapt the patch to the actual
+host backup script. Verification reads both the primary and drill data in full
+and adds disk I/O to each host backup. This optimization does not verify an
+offsite restore or remove any retained backup by itself.
+
 ## Optional ultrafeeder shutdown wrapper
 
 For a receiver image whose `telegraf` s6 service uses

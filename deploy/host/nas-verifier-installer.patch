@@ -8,16 +8,20 @@
 @@ -39,0 +44,2 @@
 +  wtf-adsb-nas-verify.timer
 +  wtf-adsb-nas-sync.timer
-@@ -64,0 +71 @@
+@@ -64,0 +71,2 @@
 +  "${ROOT_DIR}/adsb/scripts/wtf_adsb_verify_nas.py" \
-@@ -85,2 +91,0 @@
++  "${ROOT_DIR}/adsb/scripts/wtf_adsb_nas_backup_filters.py" \
+@@ -85,2 +92,0 @@
 -systemd-analyze verify "${unit_paths[@]}"
 -
-@@ -91,0 +97,7 @@
+@@ -91,0 +98,10 @@
 +
 +# Root runs the mirror verifier with its restricted SSH key. Install a
 +# root-owned copy rather than executing a script writable by the operator.
 +python3 -c 'import pathlib; p = pathlib.Path("/opt/docker-compose/adsb/scripts/wtf_adsb_verify_nas.py"); compile(p.read_bytes(), str(p), "exec")'
 +"${privilege[@]}" install -o root -g root -m 0755 \
 +  "${ROOT_DIR}/adsb/scripts/wtf_adsb_verify_nas.py" /usr/local/sbin/wtf-adsb-verify-nas
++python3 -c 'import pathlib; p = pathlib.Path("/opt/docker-compose/adsb/scripts/wtf_adsb_nas_backup_filters.py"); compile(p.read_bytes(), str(p), "exec")'
++"${privilege[@]}" install -o root -g root -m 0755 \
++  "${ROOT_DIR}/adsb/scripts/wtf_adsb_nas_backup_filters.py" /usr/local/sbin/wtf-adsb-nas-backup-filters
 +systemd-analyze verify "${unit_paths[@]}"

@@ -1,0 +1,287 @@
+#!/usr/bin/python3
+"""Protect existing NAS drill copies while omitting duplicate new transfers."""
+
+import hashlib
+import json
+import math
+import os
+import re
+import stat
+import sys
+import tarfile
+from pathlib import Path, PurePosixPath
+
+HOST = Path("@@HOST_ROOT@@")
+SNAPSHOT = re.compile(r"wtf-adsb-coordinated-[0-9]{8}T[0-9]{6}Z")
+DRILLS = ("local-restore-drill", "site-restore-drill")
+MAX_SNAPSHOTS = 1024
+MAX_VERIFIED_SNAPSHOTS = 4
+MAX_RECEIPT_BYTES = 1024 * 1024
+MAX_LOCAL_RECEIPT_BYTES = 64 * 1024 * 1024
+MAX_FILES = 100_000
+MAX_BYTES = 16 * 1024**3
+
+
+def signature(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_nlink,
+        info.st_size,
+        info.st_mode,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def read_json(path, maximum):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
+            raise ValueError("Invalid backup receipt")
+        content = stream.read(maximum + 1)
+        if len(content) > maximum or signature(info) != signature(os.fstat(stream.fileno())):
+            raise ValueError("Backup receipt changed during verification")
+        if signature(info) != signature(path.lstat()):
+            raise ValueError("Backup receipt was replaced")
+        return json.loads(content)
+
+
+def digest(path, maximum):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > maximum:
+            raise ValueError("Invalid backup file")
+        value = hashlib.file_digest(stream, "sha256").hexdigest()
+        after = os.fstat(stream.fileno())
+        if signature(before) != signature(after) or signature(before) != signature(path.lstat()):
+            raise ValueError("Backup file changed during verification")
+        return before, value
+
+
+def local_is_intact(local, state, reference=None):
+    """Recheck one local tree against its complete saved file inventory."""
+    if local.is_symlink() or not local.is_dir():
+        raise ValueError("Invalid local backup")
+    receipt = read_json(local / "backup.json", MAX_LOCAL_RECEIPT_BYTES)
+    if (
+        not isinstance(receipt, dict)
+        or set(receipt) != {"schema", "version", "inbox", "output", "state", "trees"}
+        or receipt["schema"] != "wtf-adsb.offline-local-backup"
+        or type(receipt["version"]) is not int
+        or receipt["version"] != 1
+        or receipt["state"] != state
+        or not isinstance(receipt["trees"], dict)
+        or not {"engine", "feed", "publisher", "checkpoint"} <= receipt["trees"].keys()
+    ):
+        raise ValueError("Invalid local backup receipt")
+    trees = receipt["trees"]
+    if any(not isinstance(name, str) or not name.isidentifier() for name in trees):
+        raise ValueError("Invalid backup tree name")
+    if {entry.name for entry in local.iterdir()} != {*trees, "backup.json"}:
+        raise ValueError("Backup tree set differs")
+    files, size = 0, 0
+    for name, expected in trees.items():
+        directory = local / name
+        if directory.is_symlink() or not directory.is_dir() or not isinstance(expected, dict):
+            raise ValueError("Invalid backup tree")
+        seen = set()
+        for path in directory.rglob("*"):
+            files += 1
+            if files > MAX_FILES:
+                raise ValueError("Backup tree exceeds the entry limit")
+            relative = path.relative_to(directory).as_posix()
+            info = path.lstat()
+            is_dir = stat.S_ISDIR(info.st_mode)
+            if not (is_dir or stat.S_ISREG(info.st_mode)):
+                raise ValueError("Backup tree contains a link or special file")
+            if reference is not None:
+                other = (reference / name / relative).lstat()
+                if (info.st_mode, info.st_mtime_ns) != (other.st_mode, other.st_mtime_ns):
+                    raise ValueError("Local drill metadata differs from its primary backup")
+            entry = {"mode": stat.S_IMODE(info.st_mode), "directory": is_dir}
+            if not is_dir:
+                size += info.st_size
+                if size > MAX_BYTES:
+                    raise ValueError("Backup tree exceeds the byte limit")
+                saved, checksum = digest(path, MAX_BYTES - size + info.st_size)
+                if signature(saved) != signature(info):
+                    raise ValueError("Backup file changed during verification")
+                entry.update(size=info.st_size, sha256=checksum)
+            recorded = expected.get(relative)
+            if (
+                not isinstance(recorded, dict)
+                or type(recorded.get("mode")) is not int
+                or type(recorded.get("directory")) is not bool
+                or (not is_dir and type(recorded.get("size")) is not int)
+                or recorded != entry
+            ):
+                raise ValueError("Backup tree differs from its receipt")
+            seen.add(relative)
+        if seen != expected.keys():
+            raise ValueError("Backup tree is incomplete")
+    return receipt
+
+
+def site_drill_is_intact(snapshot, expected_checksum):
+    """Check the site archive and every restored entry without extracting it."""
+    archive_path = snapshot / "site.tar"
+    archive_info, checksum = digest(archive_path, 2 * 1024**3)
+    if checksum != expected_checksum:
+        raise ValueError("Site archive differs from its receipt")
+    restored = snapshot / "site-restore-drill"
+    if restored.is_symlink() or not restored.is_dir() or stat.S_IMODE(restored.stat().st_mode) != 0o700:
+        raise ValueError("Invalid site restore drill")
+    descriptor = os.open(archive_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        if signature(os.fstat(stream.fileno())) != signature(archive_info):
+            raise ValueError("Site archive changed before verification")
+        names, size = set(), 0
+        with tarfile.open(fileobj=stream, mode="r:") as archive:
+            for member in archive:
+                parts = PurePosixPath(member.name).parts
+                if (
+                    not parts
+                    or parts[0] != "site"
+                    or any(part in {"..", "."} for part in parts)
+                    or member.name.startswith("/")
+                    or member.name.rstrip("/") != "/".join(parts)
+                    or not (member.isfile() or member.isdir())
+                    or parts in names
+                ):
+                    raise ValueError("Invalid site archive entry")
+                names.add(parts)
+                if len(names) > MAX_FILES:
+                    raise ValueError("Site archive exceeds the entry limit")
+                target = restored.joinpath(*parts)
+                info = target.lstat()
+                if (
+                    type(member.mtime) not in (int, float)
+                    or not math.isfinite(member.mtime)
+                    or info.st_mtime != member.mtime
+                ):
+                    raise ValueError("Site entry timestamp differs from its archive")
+                if member.isdir():
+                    expected_modes = {member.mode & 0o777, (member.mode & 0o777) & ~0o077}
+                    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) not in expected_modes:
+                        raise ValueError("Site directory differs from its archive")
+                else:
+                    size += member.size
+                    if member.size < 0 or size > 2 * 1024**3:
+                        raise ValueError("Site archive exceeds the byte limit")
+                    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != member.mode & 0o777:
+                        raise ValueError("Site file differs from its archive")
+                    saved, file_checksum = digest(target, member.size)
+                    if signature(saved) != signature(info) or saved.st_size != member.size:
+                        raise ValueError("Site file changed during verification")
+                    with archive.extractfile(member) as content:
+                        if hashlib.file_digest(content, "sha256").hexdigest() != file_checksum:
+                            raise ValueError("Site file differs from its archive")
+        actual = set()
+        for path in restored.rglob("*"):
+            info = path.lstat()
+            if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                raise ValueError("Site drill contains a link or special file")
+            actual.add(path.relative_to(restored).parts)
+            if len(actual) > MAX_FILES:
+                raise ValueError("Site drill exceeds the entry limit")
+        if actual != names or ("site", "index.html") not in names:
+            raise ValueError("Site drill differs from its archive")
+        if signature(os.fstat(stream.fileno())) != signature(archive_info):
+            raise ValueError("Site archive changed during verification")
+    if signature(archive_path.lstat()) != signature(archive_info):
+        raise ValueError("Site archive was replaced")
+
+
+def primary_and_drills_are_intact(snapshot, bundle):
+    primary = snapshot / "local"
+    drill = snapshot / "local-restore-drill"
+    original = local_is_intact(primary, bundle["local"])
+    restored = local_is_intact(drill, bundle["local"], reference=primary)
+    original_root, restored_root = primary.stat(), drill.stat()
+    if original != restored or (original_root.st_mode, original_root.st_mtime_ns) != (
+        restored_root.st_mode,
+        restored_root.st_mtime_ns,
+    ):
+        raise ValueError("Local restore drill differs from its primary backup")
+    primary_info, primary_receipt = digest(primary / "backup.json", MAX_LOCAL_RECEIPT_BYTES)
+    drill_info, drill_receipt = digest(drill / "backup.json", MAX_LOCAL_RECEIPT_BYTES)
+    if primary_receipt != drill_receipt or (primary_info.st_mode, primary_info.st_mtime_ns) != (
+        drill_info.st_mode,
+        drill_info.st_mtime_ns,
+    ):
+        raise ValueError("Local restore receipt differs")
+    site_drill_is_intact(snapshot, bundle["website"]["site_sha256"])
+
+
+def completed(snapshot):
+    """Recognize a receipt written after all coordinated restore drills."""
+    try:
+        value = read_json(snapshot / "bundle.json", MAX_RECEIPT_BYTES)
+        if not (
+            isinstance(value, dict)
+            and type(value.get("version")) is int
+            and value["version"] == 1
+            and all(
+                isinstance(value.get(name), dict)
+                for name in ("local", "website", "images", "image_restore", "ghost_restore")
+            )
+            and type(value["ghost_restore"].get("tables")) is int
+            and value["ghost_restore"]["tables"] > 0
+            and type(value["image_restore"].get("images")) is int
+            and value["image_restore"]["images"] > 0
+            and isinstance(value["website"].get("site_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", value["website"]["site_sha256"])
+        ):
+            return False
+        primary_and_drills_are_intact(snapshot, value)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, tarfile.TarError):
+        return False
+    return True
+
+
+def filters(host):
+    """Return protect rules first, then exclusions, for current snapshot directories."""
+    host = Path(host)
+    if not host.is_absolute() or any(path.is_symlink() for path in (host, *host.parents)):
+        raise ValueError("Invalid backup host directory")
+    candidates = []
+    for parent in (host / "manual-backups", host / "backups"):
+        if parent.is_symlink():
+            raise ValueError("Backup parent is a symlink")
+        if not parent.exists():
+            continue
+        if not parent.is_dir():
+            raise ValueError("Backup parent is not a directory")
+        for path in parent.iterdir():
+            if SNAPSHOT.fullmatch(path.name) and not path.is_symlink() and path.is_dir():
+                candidates.append(path)
+                if len(candidates) > MAX_SNAPSHOTS:
+                    raise ValueError("Too many coordinated backup directories")
+    candidates.sort(key=lambda path: path.name, reverse=True)
+    snapshots = [path for path in candidates[:MAX_VERIFIED_SNAPSHOTS] if completed(path)]
+    patterns = [str(snapshot / drill) + "/***" for snapshot in snapshots for drill in DRILLS]
+    return ["--filter=P " + pattern for pattern in patterns] + [
+        "--filter=- " + pattern for pattern in patterns
+    ]
+
+
+def main():
+    try:
+        values = filters(HOST)
+        if values:
+            data = memoryview(b"\0".join(os.fsencode(value) for value in values) + b"\0")
+            while data:
+                written = os.write(sys.stdout.fileno(), data)
+                if written <= 0:
+                    raise OSError("Could not write backup filters")
+                data = data[written:]
+    except (OSError, ValueError) as error:
+        print(f"ADS-B mirror filter unavailable ({type(error).__name__}); copying all files", file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    main()
