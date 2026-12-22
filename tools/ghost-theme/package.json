@@ -21,12 +21,12 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.0",
-    "gscan": "6.6.1",
+    "gscan": "6.8.0",
     "node": "24.22.1"
   },
   "overrides": {
-    "gscan": {
-      "handlebars": "4.7.10"
+    "archiver": {
+      "readdir-glob": "4.0.0"
     }
   },
   "allowScripts": {
