@@ -5,21 +5,42 @@ This is a discovery aid, not an erasure tool or proof that all copies are gone.
 """
 
 import argparse
+import bz2
 import gzip
+import html
 import json
+import lzma
 import os
 import stat
 import sys
 import tarfile
 import tempfile
+import unicodedata
 import zipfile
 import zlib
 from pathlib import Path
+from urllib.parse import quote
+
+try:
+    from compression import zstd
+except ImportError:  # Python versions before 3.14
+    zstd = None
 
 CHUNK = 1024 * 1024
 MAX_EXPANDED = 20 * 1024**3
+MAX_DECODER_MEMORY = 256 * 1024**2
 MAX_DEPTH = 5
 MAX_ARCHIVE_ENTRIES = 100_000
+ARCHIVE_ERRORS = (
+    OSError,
+    ValueError,
+    tarfile.TarError,
+    zipfile.BadZipFile,
+    RuntimeError,
+    EOFError,
+    zlib.error,
+    lzma.LZMAError,
+) + ((zstd.ZstdError,) if zstd is not None else ())
 
 
 def _patterns(terms):
@@ -32,9 +53,23 @@ def _patterns(terms):
         )
     ):
         raise ValueError("Privacy terms must be a nonempty bounded list of literal strings")
-    return [
-        {term.encode(encoding).lower() for encoding in ("utf-8", "utf-16le", "utf-16be")} for term in terms
-    ]
+    result = []
+    for term in terms:
+        forms = set()
+        for normalization in ("NFC", "NFD"):
+            normalized = unicodedata.normalize(normalization, term)
+            for text in (normalized, normalized.lower(), normalized.upper(), normalized.title()):
+                forms.update(
+                    (text, json.dumps(text, ensure_ascii=True)[1:-1], html.escape(text), quote(text, safe=""))
+                )
+        result.append(
+            {
+                form.encode(encoding).lower()
+                for form in forms
+                for encoding in ("utf-8", "utf-16le", "utf-16be")
+            }
+        )
+    return result
 
 
 def _matches(stream, patterns):
@@ -60,7 +95,7 @@ def _record(report, name, indices):
 
 
 def _expanded(source, budget):
-    # Anonymous temporary files avoid leaving expanded private evidence on disk.
+    # Anonymous temporary files avoid leaving named expanded artifacts.
     copy = tempfile.TemporaryFile(mode="w+b", dir="/var/tmp")
     try:
         while chunk := source.read(CHUNK):
@@ -75,30 +110,128 @@ def _expanded(source, budget):
         raise
 
 
+def _expanded_xz(source, budget):
+    # LZMAFile does not expose its decoder memory limit. Decode concatenated
+    # streams explicitly so an archive cannot request an unbounded dictionary.
+    copy = tempfile.TemporaryFile(mode="w+b", dir="/var/tmp")
+    try:
+        decoder = lzma.LZMADecompressor(memlimit=MAX_DECODER_MEMORY)
+        data = b""
+        while True:
+            if decoder.eof:
+                data = decoder.unused_data or source.read(CHUNK)
+                if not data:
+                    break
+                decoder = lzma.LZMADecompressor(memlimit=MAX_DECODER_MEMORY)
+            elif decoder.needs_input:
+                data = source.read(CHUNK)
+                if not data:
+                    raise EOFError("Incomplete XZ stream")
+            else:
+                data = b""
+            chunk = decoder.decompress(data, max_length=CHUNK)
+            budget[0] += len(chunk)
+            if budget[0] > MAX_EXPANDED:
+                raise ValueError("Expanded archive limit reached")
+            copy.write(chunk)
+        copy.seek(0)
+        return copy
+    except BaseException:
+        copy.close()
+        raise
+
+
+def _archive_kind(name, stream):
+    """Recognize archives by content as well as by their filename."""
+    stream.seek(0)
+    header = stream.read(512)
+    stream.seek(0)
+    if header.startswith((b"7z\xbc\xaf\x27\x1c", b"Rar!")):
+        return "unsupported"
+    if header.startswith(b"\x1f\x8b"):
+        return "gzip"
+    if header.startswith(b"BZh"):
+        return "bzip2"
+    if header.startswith(b"\xfd7zXZ\x00"):
+        return "xz"
+    if header.startswith(b"\x28\xb5\x2f\xfd"):
+        return "zstd"
+    if header.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        return "zip"
+    if header[257:262] == b"ustar":
+        return "tar"
+    lower = name.lower()
+    if lower.endswith((".7z", ".rar")):
+        return "unsupported"
+    if lower.endswith((".gz", ".tgz")):
+        return "gzip"
+    if lower.endswith((".bz2", ".tbz2")):
+        return "bzip2"
+    if lower.endswith((".xz", ".txz")):
+        return "xz"
+    if lower.endswith((".zst", ".zstd", ".tzst")):
+        return "zstd"
+    if lower.endswith(".tar"):
+        return "tar"
+    if lower.endswith(".zip"):
+        return "zip"
+    return None
+
+
+def _decompressor(kind, stream):
+    if kind == "gzip":
+        return gzip.GzipFile(fileobj=stream)
+    if kind == "bzip2":
+        return bz2.BZ2File(stream)
+    if kind == "zstd" and zstd is not None:
+        return zstd.ZstdFile(stream, options={zstd.DecompressionParameter.window_log_max: 28})
+    raise ValueError("Unsupported compression")
+
+
 def _scan(name, stream, patterns, report, budget, depth=0):
     stream.seek(0)
     _record(report, name, _named_matches(name, patterns) | _matches(stream, patterns))
-    lower = name.lower()
-    if lower.endswith((".7z", ".bz2", ".rar", ".xz", ".zst")):
+    kind = _archive_kind(name, stream)
+    if kind == "unsupported" or (kind == "zstd" and zstd is None):
         report["unresolved"].append({"path": name, "reason": "unsupported archive format"})
         return
-    if not lower.endswith((".gz", ".tgz", ".tar", ".zip")):
+    if kind is None:
         return
     if depth >= MAX_DEPTH:
         report["unresolved"].append({"path": name, "reason": "archive nesting limit"})
         return
     stream.seek(0)
     try:
-        if lower.endswith((".gz", ".tgz")):
-            with gzip.GzipFile(fileobj=stream) as compressed, _expanded(compressed, budget) as inner:
-                child = name[:-4] + ".tar" if lower.endswith(".tgz") else name[:-3]
+        if kind in {"gzip", "bzip2", "xz", "zstd"}:
+            if kind == "xz":
+                expanded = _expanded_xz(stream, budget)
+            else:
+                with _decompressor(kind, stream) as compressed:
+                    expanded = _expanded(compressed, budget)
+            with expanded as inner:
+                tar_suffixes = (
+                    ".tar.gz",
+                    ".tgz",
+                    ".tar.bz2",
+                    ".tbz2",
+                    ".tar.xz",
+                    ".txz",
+                    ".tar.zst",
+                    ".tar.zstd",
+                    ".tzst",
+                )
+                child = name + "!" + kind + (".tar" if name.lower().endswith(tar_suffixes) else "")
                 _scan(child, inner, patterns, report, budget, depth + 1)
-        elif lower.endswith(".tar"):
+        elif kind == "tar":
             with tarfile.open(fileobj=stream, mode="r:") as archive:
                 for index, member in enumerate(archive):
                     if index >= MAX_ARCHIVE_ENTRIES:
                         raise ValueError("Archive entry limit reached")
                     child = name + "!" + member.name
+                    if "!" in member.name:
+                        report["unresolved"].append(
+                            {"path": child, "reason": "ambiguous archive member name"}
+                        )
                     _record(report, child, _named_matches(member.name, patterns))
                     if member.isfile():
                         with archive.extractfile(member) as source, _expanded(source, budget) as inner:
@@ -113,6 +246,10 @@ def _scan(name, stream, patterns, report, budget, depth=0):
                     if index >= MAX_ARCHIVE_ENTRIES:
                         raise ValueError("Archive entry limit reached")
                     child = name + "!" + member.filename
+                    if "!" in member.filename:
+                        report["unresolved"].append(
+                            {"path": child, "reason": "ambiguous archive member name"}
+                        )
                     _record(report, child, _named_matches(member.filename, patterns))
                     mode = (member.external_attr >> 16) & 0o170000
                     if mode == stat.S_IFLNK:
@@ -120,15 +257,7 @@ def _scan(name, stream, patterns, report, budget, depth=0):
                     elif not member.is_dir():
                         with archive.open(member) as source, _expanded(source, budget) as inner:
                             _scan(child, inner, patterns, report, budget, depth + 1)
-    except (
-        OSError,
-        ValueError,
-        tarfile.TarError,
-        zipfile.BadZipFile,
-        RuntimeError,
-        EOFError,
-        zlib.error,
-    ):
+    except ARCHIVE_ERRORS:
         report["unresolved"].append({"path": name, "reason": "archive could not be fully inspected"})
 
 
@@ -147,6 +276,8 @@ def inventory(roots, terms):
         paths = [root, *sorted(root.rglob("*"))] if root.is_dir() else [root]
         for path in paths:
             name = str(path)
+            if "!" in name:
+                report["unresolved"].append({"path": name, "reason": "ambiguous filesystem path"})
             if path.is_symlink():
                 report["unresolved"].append({"path": name, "reason": "symbolic link"})
             elif path.is_dir():

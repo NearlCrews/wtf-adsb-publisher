@@ -1,13 +1,16 @@
 """Privacy discovery reports paths, never matching contents or literal terms."""
 
+import bz2
 import gzip
 import io
 import json
+import lzma
 import sqlite3
 import subprocess
 import sys
 import tarfile
 import tempfile
+import unicodedata
 import unittest
 import zipfile
 from contextlib import closing
@@ -52,6 +55,26 @@ class PrivacyInventoryTests(unittest.TestCase):
         self.assertEqual(names, {"one.txt", "two.bin", "evidence.sqlite3"})
         self.assertEqual(result["unresolved"], [])
 
+    def test_finds_escaped_and_normalized_terms_in_files_and_nested_archives(self):
+        term = "Müller & Sons"
+        (self.root / "json.txt").write_text(json.dumps({"owner": term}, ensure_ascii=True))
+        (self.root / "html.txt").write_text("Müller &amp; Sons")
+        (self.root / "url.txt").write_text("M%C3%BCller%20%26%20Sons")
+        (self.root / "normalized.txt").write_text(unicodedata.normalize("NFD", term))
+        tar(self.root / "saved.tar", [("record.json.gz", gzip.compress(json.dumps(term).encode()))])
+        result = privacy_inventory.inventory([self.root], [term])
+        names = {Path(item["path"].split("!")[0]).name for item in result["matches"]}
+        self.assertEqual(names, {"json.txt", "html.txt", "url.txt", "normalized.txt", "saved.tar"})
+        self.assertEqual(result["unresolved"], [])
+
+    def test_encoded_match_across_chunk_boundary(self):
+        path = self.root / "content"
+        # Use a UTF-8 URL representation with a match crossing a read boundary.
+        path.write_bytes(b"x" * 63 + b"M%C3%BCller%20%26%20Sons")
+        with patch.object(privacy_inventory, "CHUNK", 64):
+            result = privacy_inventory.inventory([path], ["Müller & Sons"])
+        self.assertEqual([item["path"] for item in result["matches"]], [str(path)])
+
     def test_scans_compressed_nested_archive_and_flags_links(self):
         path = self.root / "backup.tar"
         tar(path, [("dump.sql.gz", gzip.compress(b"record ABCDEF")), ("link", None)])
@@ -61,6 +84,92 @@ class PrivacyInventoryTests(unittest.TestCase):
             any(item["reason"] == "archive link or special entry" for item in result["unresolved"])
         )
 
+    def test_gzip_member_path_cannot_be_confused_with_a_separate_file(self):
+        (self.root / "record").write_text("unrelated")
+        compressed = self.root / "record.gz"
+        compressed.write_bytes(gzip.compress(b"sensitive abcdef"))
+        result = privacy_inventory.inventory([self.root], ["abcdef"])
+        self.assertEqual([item["path"] for item in result["matches"]], [str(compressed) + "!gzip"])
+
+    def test_old_tar_inside_tgz_is_scanned_without_tar_magic(self):
+        data = b"record abcdef"
+        member = tarfile.TarInfo("record.txt")
+        member.size = len(data)
+        header = bytearray(member.tobuf(format=tarfile.USTAR_FORMAT))
+        header[257:265] = b"\0" * 8
+        header[148:156] = b" " * 8
+        header[148:156] = f"{sum(header):06o}\0 ".encode()
+        content = bytes(header) + data + b"\0" * (512 - len(data)) + b"\0" * 1024
+        path = self.root / "archive.tgz"
+        path.write_bytes(gzip.compress(content))
+        result = privacy_inventory.inventory([path], ["abcdef"])
+        self.assertTrue(any("!gzip.tar!record.txt" in item["path"] for item in result["matches"]))
+        self.assertEqual(result["unresolved"], [])
+
+    def test_recognizes_archives_without_extensions_and_flags_unsupported_formats(self):
+        inner = io.BytesIO()
+        with zipfile.ZipFile(inner, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("record", "sensitive ABCDEF")
+        (self.root / "nested").write_bytes(gzip.compress(inner.getvalue()))
+        (self.root / "unidentified").write_bytes(b"7z\xbc\xaf\x27\x1copaque")
+        result = privacy_inventory.inventory([self.root], ["abcdef"])
+        self.assertTrue(any("nested!gzip!record" in item["path"] for item in result["matches"]))
+        self.assertTrue(
+            any(
+                item["path"].endswith("unidentified") and item["reason"] == "unsupported archive format"
+                for item in result["unresolved"]
+            )
+        )
+
+    def test_separator_in_real_names_is_reported_as_ambiguous(self):
+        (self.root / "ordinary!name").write_text("abcdef")
+        with zipfile.ZipFile(self.root / "bundle.zip", "w") as archive:
+            archive.writestr("entry!name", "abcdef")
+        result = privacy_inventory.inventory([self.root], ["abcdef"])
+        self.assertEqual(
+            {item["reason"] for item in result["unresolved"]},
+            {"ambiguous filesystem path", "ambiguous archive member name"},
+        )
+
+    def test_common_linux_compression_is_scanned_and_corruption_is_unresolved(self):
+        (self.root / "data.bz2").write_bytes(bz2.compress(b"record abcdef"))
+        (self.root / "data.xz").write_bytes(lzma.compress(b"record abcdef"))
+        (self.root / "broken.xz").write_bytes(b"\xfd7zXZ\x00invalid")
+        if privacy_inventory.zstd is not None:
+            (self.root / "data.zst").write_bytes(privacy_inventory.zstd.compress(b"record abcdef"))
+            (self.root / "broken.zst").write_bytes(b"\x28\xb5\x2f\xfdinvalid")
+        else:
+            (self.root / "data.zst").write_bytes(b"\x28\xb5\x2f\xfdopaque")
+        result = privacy_inventory.inventory([self.root], ["abcdef"])
+        names = {Path(item["path"].split("!")[0]).name for item in result["matches"]}
+        expected = {"data.bz2", "data.xz"}
+        if privacy_inventory.zstd is not None:
+            expected.add("data.zst")
+        self.assertEqual(names, expected)
+        self.assertTrue(any(item["path"].endswith("broken.xz") for item in result["unresolved"]))
+        if privacy_inventory.zstd is None:
+            self.assertTrue(any(item["path"].endswith("data.zst") for item in result["unresolved"]))
+        else:
+            self.assertTrue(any(item["path"].endswith("broken.zst") for item in result["unresolved"]))
+
+    def test_xz_concatenation_and_decoder_memory_limit(self):
+        path = self.root / "joined.xz"
+        path.write_bytes(lzma.compress(b"private abc") + lzma.compress(b"def content"))
+        with patch.object(privacy_inventory, "CHUNK", 3):
+            result = privacy_inventory.inventory([path], ["abcdef"])
+        self.assertTrue(any(item["path"].endswith("!xz") for item in result["matches"]))
+        self.assertEqual(result["unresolved"], [])
+        with patch.object(privacy_inventory, "MAX_DECODER_MEMORY", 1024 * 1024):
+            limited = privacy_inventory.inventory([path], ["abcdef"])
+        self.assertEqual(limited["unresolved"][0]["reason"], "archive could not be fully inspected")
+
+    def test_zstandard_is_unresolved_when_runtime_lacks_decoder(self):
+        path = self.root / "saved.zst"
+        path.write_bytes(b"\x28\xb5\x2f\xfdopaque")
+        with patch.object(privacy_inventory, "zstd", None):
+            result = privacy_inventory.inventory([path], ["abcdef"])
+        self.assertEqual(result["unresolved"], [{"path": str(path), "reason": "unsupported archive format"}])
+
     def test_archive_limit_is_reported_as_unresolved(self):
         path = self.root / "data.gz"
         path.write_bytes(gzip.compress(b"abcdefgh" * 20))
@@ -68,11 +177,25 @@ class PrivacyInventoryTests(unittest.TestCase):
             result = privacy_inventory.inventory([path], ["abcdef"])
         self.assertEqual(result["unresolved"][0]["reason"], "archive could not be fully inspected")
 
+    def test_expansion_budget_applies_to_each_supported_compressor(self):
+        samples = {"bz2": bz2.compress(b"x" * 100), "xz": lzma.compress(b"x" * 100)}
+        if privacy_inventory.zstd is not None:
+            samples["zst"] = privacy_inventory.zstd.compress(b"x" * 100)
+        with patch.object(privacy_inventory, "MAX_EXPANDED", 10):
+            for suffix, data in samples.items():
+                with self.subTest(suffix=suffix):
+                    path = self.root / ("compressed." + suffix)
+                    path.write_bytes(data)
+                    result = privacy_inventory.inventory([path], ["abcdef"])
+                    self.assertEqual(
+                        result["unresolved"][0]["reason"], "archive could not be fully inspected"
+                    )
+
     def test_zip_contents_are_scanned_and_unsupported_archives_are_flagged(self):
         path = self.root / "site.zip"
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("story.txt", "Record ABCDEF")
-        (self.root / "other.zst").write_bytes(b"opaque")
+        (self.root / "other.7z").write_bytes(b"opaque")
         result = privacy_inventory.inventory([self.root], ["abcdef"])
         self.assertTrue(any("story.txt" in item["path"] for item in result["matches"]))
         self.assertTrue(any(item["reason"] == "unsupported archive format" for item in result["unresolved"]))

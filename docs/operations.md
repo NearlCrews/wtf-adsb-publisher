@@ -167,8 +167,10 @@ restricted storage and never restore over live state.
 
 `tools/privacy_inventory.py` can help locate literal terms in explicitly named
 private directories or files, including SQLite files and their retained bytes,
-and nested gzip, tar, and ZIP archives. Put a JSON array of terms in a file owned
-by the operator with mode 0600, then choose a new report path. Keep the case
+and nested gzip, bzip2, XZ, tar, and ZIP archives. Zstandard is supported on
+Python 3.14 or newer; older runtimes flag it for investigation. Put a JSON array
+of terms in a file owned by the operator with mode 0600, then choose a new
+report path. Keep the case
 directory outside the scanned roots so the inventory does not count its own
 input as another retained copy:
 
@@ -177,12 +179,20 @@ python tools/privacy_inventory.py --terms /private/case/terms.json --root /priva
 ```
 
 The command prints counts only. The mode-0600 report contains private paths and
-term numbers, but not the terms or matching content. It flags unreadable files,
-links, unsupported archive formats, and archive limits for investigation.
-Scanning is limited to supplied roots and literal UTF-8 or UTF-16 byte forms;
-it can miss encoded, transformed, encrypted, remote, cached, or unlisted copies.
-An inventory does not delete anything and cannot prove erasure. A privacy
-request still needs coordinated removal and verification across the producer,
+term numbers, without copying matching file contents. Paths can themselves
+contain identifying terms. It recognizes common archive formats by filename or
+file signature. Archive contents appear under `!`-separated display paths,
+which are not separate filesystem paths. Literal `!` characters in names are
+flagged as ambiguous. The report also flags unreadable files, links, unsupported
+archive formats, and archive limits for investigation.
+Scanning is limited to supplied roots and selected UTF-8 or UTF-16 forms. It
+also looks for common JSON, HTML, URL-escaped, and Unicode-normalized forms,
+but can miss other encoded, transformed, encrypted, remote, cached, or unlisted
+copies. Matching is a discovery aid, not exhaustive Unicode case folding.
+Archive contents are expanded into anonymous temporary files; filesystem blocks
+may retain data after the files close. An inventory does not delete anything and
+cannot prove erasure. A privacy request still needs coordinated removal and
+verification across the producer,
 publisher, Ghost, static releases, backups, and external copies.
 
 ## Offline local feed retention
