@@ -1,0 +1,147 @@
+#!/usr/bin/python3
+"""Compare a completed coordinated backup with a write-only rsync mirror."""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shlex
+import stat
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HOST = Path("@@HOST_ROOT@@")
+LOCK = Path("@@PUBLISHER_ROOT@@/.private/container/control/maintenance-owner.lock")
+SNAPSHOT = re.compile(r"wtf-adsb-coordinated-([0-9]{8}T[0-9]{6}Z)")
+DESTINATION = re.compile(r"[a-z_][a-z0-9_.-]{0,63}@[A-Za-z0-9][A-Za-z0-9.-]*:")
+MEMBERS = ("local", "ghost.tar", "site.tar", "images.tar", "bundle.json")
+
+
+def latest_snapshot(host, now):
+    """Find the newest completed snapshot, while rejecting newer incomplete ones."""
+    candidates = []
+    for parent in (host / "manual-backups", host / "backups"):
+        if not parent.exists():
+            continue
+        if parent.is_symlink() or not parent.is_dir():
+            raise ValueError("Invalid backup parent")
+        for path in parent.iterdir():
+            match = SNAPSHOT.fullmatch(path.name)
+            if not match:
+                continue
+            stamp = datetime.strptime(match[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            if path.is_symlink() or not path.is_dir():
+                raise ValueError("Invalid snapshot directory")
+            candidates.append((stamp, path))
+    complete = [(stamp, path) for stamp, path in candidates if (path / "bundle.json").is_file()]
+    if not complete:
+        raise ValueError("No completed coordinated backup")
+    stamp, root = max(complete, key=lambda entry: entry[0])
+    if sum(other == stamp for other, _ in candidates) != 1:
+        raise ValueError("Ambiguous coordinated backup timestamp")
+    if any(other > stamp for other, _ in candidates):
+        raise ValueError("A newer coordinated backup is incomplete")
+    if stamp > now + timedelta(minutes=10) or now - stamp > timedelta(days=10):
+        raise ValueError("Latest coordinated backup is stale or dated in the future")
+    for name in MEMBERS:
+        path = root / name
+        if path.is_symlink() or not (path.is_dir() if name == "local" else path.is_file()):
+            raise ValueError("Coordinated backup has a missing or invalid member")
+    receipt = root / "bundle.json"
+    if receipt.stat().st_size > 1024 * 1024:
+        raise ValueError("Invalid coordinated backup receipt")
+    data = json.loads(receipt.read_text())
+    if (
+        not isinstance(data, dict)
+        or type(data.get("version")) is not int
+        or data["version"] != 1
+        or not all(isinstance(data.get(name), dict) for name in ("local", "website", "images"))
+    ):
+        raise ValueError("Invalid coordinated backup receipt")
+    return root
+
+
+def validate_local_tree(root):
+    """Reject entries that rsync would skip or treat as links."""
+
+    def fail(error):
+        raise error
+
+    for _, directories, files, descriptor in os.fwalk(root / "local", onerror=fail, follow_symlinks=False):
+        for name in (*directories, *files):
+            mode = os.stat(name, dir_fd=descriptor, follow_symlinks=False).st_mode
+            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                raise ValueError("Coordinated backup contains a link or special entry")
+
+
+def compare(root, destination, key):
+    """Compare files and directory presence without changing either copy."""
+    if not DESTINATION.fullmatch(destination):
+        raise ValueError("Invalid mirror destination")
+    key = Path(key)
+    info = key.lstat()
+    if not key.is_absolute() or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        raise ValueError("Mirror SSH identity must be a root-owned private file")
+    validate_local_tree(root)
+    ssh = shlex.join(
+        [
+            "ssh",
+            "-i",
+            str(key),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "StrictHostKeyChecking=yes",
+        ]
+    )
+    result = subprocess.run(
+        [
+            "rsync",
+            "--dry-run",
+            "--recursive",
+            "--links",
+            "--checksum",
+            "--relative",
+            "--omit-dir-times",
+            "--no-specials",
+            "--no-devices",
+            "--itemize-changes",
+            "--out-format=%i",
+            "--timeout=600",
+            "-e",
+            ssh,
+            *(str(root / member) for member in MEMBERS),
+            destination,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    if result.returncode:
+        raise ValueError("Mirror comparison failed")
+    if result.stdout.strip():
+        raise ValueError("Mirror is missing entries or differs from the completed backup")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--destination", required=True)
+    parser.add_argument("--identity", required=True, type=Path)
+    args = parser.parse_args()
+    descriptor = os.open(LOCK, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        root = latest_snapshot(HOST, datetime.now(timezone.utc))
+        compare(root, args.destination, args.identity)
+    print("Coordinated backup mirror comparison passed; independent restore not verified")
+
+
+if __name__ == "__main__":
+    main()

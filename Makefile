@@ -12,6 +12,8 @@ lint: lint-python lint-assets lint-deploy lint-theme
 lint-python:
 	ruff check src tools tests deploy/ghost-preview/*.py deploy/container/*.py
 	ruff format --check src tools tests deploy/ghost-preview/*.py deploy/container/*.py
+	ruff check --extension in:python deploy/host/templates/scripts/wtf_adsb_verify_nas.py.in deploy/host/templates/tests/test_verify_nas_mirror.py.in deploy/host/templates/monitoring/observe.py.in deploy/host/templates/monitoring/test_observe.py.in
+	ruff format --check --extension in:python deploy/host/templates/scripts/wtf_adsb_verify_nas.py.in deploy/host/templates/tests/test_verify_nas_mirror.py.in deploy/host/templates/monitoring/observe.py.in deploy/host/templates/monitoring/test_observe.py.in
 
 lint-assets:
 	npm run lint

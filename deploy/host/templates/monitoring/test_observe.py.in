@@ -14,6 +14,44 @@ observer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(observer)
 
 
+class MirrorVerifierStatusTests(unittest.TestCase):
+    def test_optional_service_status(self):
+        active = "LoadState=loaded\nActiveState=active\n"
+        cases = (
+            (["LoadState=not-found\n"], None),
+            (["LoadState=loaded\nResult=success\n", active], True),
+            (["LoadState=loaded\nResult=exit-code\n", active], False),
+            (["LoadState=loaded\nResult=success\n", "LoadState=loaded\nActiveState=inactive\n"], False),
+        )
+        for outputs, expected in cases:
+            with self.subTest(outputs=outputs), patch.object(observer, "command", side_effect=outputs):
+                self.assertEqual(observer.mirror_verifier_status(), expected)
+
+    def test_failed_check_enters_existing_sustained_alert_and_metrics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "textfile").mkdir()
+            with (
+                patch.object(observer, "ROOT", root),
+                patch.object(observer, "STATE", root / "state"),
+                patch.object(observer, "collect", side_effect=lambda _: (observer.Metrics(), [])),
+                patch.object(observer, "mirror_verifier_status", return_value=False),
+                patch.object(observer.time, "time", side_effect=[1000, 1301]),
+                patch.object(sys, "argv", ["observe.py", "--no-notify"]),
+                patch("builtins.print"),
+            ):
+                observer.main()
+                observer.main()
+            state = json.loads((root / "state/state.json").read_text())
+            self.assertIn("ADS-B backup: NAS mirror verification failed", state["sustained"])
+            self.assertIn("adsb_backup_mirror_ok 0", (root / "textfile/adsb.prom").read_text())
+
+    def test_invalid_status_is_not_reported_as_success(self):
+        with patch.object(observer, "command", return_value="LoadState=loaded\n"):
+            with self.assertRaises(ValueError):
+                observer.mirror_verifier_status()
+
+
 class AlertPolicyTests(unittest.TestCase):
     def test_short_failure_does_not_notify(self):
         state, event = observer.transition({}, ["feed disconnected"], 1000)

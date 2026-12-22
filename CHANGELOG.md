@@ -22,6 +22,8 @@ versions, and evidence contract versions are tracked separately.
   perform or prove privacy erasure.
 - Optional host templates for an ultrafeeder Telegraf shutdown wrapper and
   offline candidate-image checks.
+- Optional read-only checksum verification for a coordinated backup on a
+  write-only rsync mirror.
 
 - Stories for six engine kinds: winds aloft days, foreign military listings,
   operator first sightings, aerobatic practice, unlisted addresses, and

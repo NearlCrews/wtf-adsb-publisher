@@ -381,6 +381,25 @@ def collect(now):
     return metrics, sorted(set(problems))
 
 
+def mirror_verifier_status():
+    """Return the optional mirror verifier's result, or None when not installed."""
+    output = command(
+        ["systemctl", "show", "wtf-adsb-nas-verify.service", "--property=LoadState", "--property=Result"]
+    )
+    fields = dict(line.split("=", 1) for line in output.splitlines())
+    if fields.get("LoadState") == "not-found":
+        return None
+    if fields.get("LoadState") != "loaded" or not fields.get("Result"):
+        raise ValueError("Invalid mirror verifier service status")
+    timer = command(
+        ["systemctl", "show", "wtf-adsb-nas-verify.timer", "--property=LoadState", "--property=ActiveState"]
+    )
+    timer_fields = dict(line.split("=", 1) for line in timer.splitlines())
+    if timer_fields.get("LoadState") != "loaded" or not timer_fields.get("ActiveState"):
+        raise ValueError("Invalid mirror verifier timer status")
+    return fields["Result"] == "success" and timer_fields["ActiveState"] == "active"
+
+
 def transition(previous, problems, now, maintenance=False):
     """Require five continuous minutes of each fault, with ten-minute notification cooldown."""
     if maintenance:
@@ -531,6 +550,15 @@ def main():
             metrics, problems = Metrics(), ["ADS-B telemetry collection unavailable"]
             metrics.add("adsb_observer_success", 0)
             print(f"Observation failed ({type(error).__name__}); no services were changed", flush=True)
+        try:
+            mirror_ok = mirror_verifier_status()
+            if mirror_ok is not None:
+                metrics.add("adsb_backup_mirror_ok", int(mirror_ok))
+                if not mirror_ok:
+                    problems.append("ADS-B backup: NAS mirror verification failed")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            metrics.add("adsb_backup_mirror_ok", 0)
+            problems.append("ADS-B backup: NAS mirror verification status unavailable")
         metrics.add("adsb_observer_timestamp_seconds", now)
         metrics.add("adsb_maintenance", int(maintenance))
         state, event = transition(previous, problems, now, maintenance)

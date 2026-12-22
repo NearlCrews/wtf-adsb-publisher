@@ -1,0 +1,131 @@
+"""The mirror check fails closed and never changes the remote backup."""
+
+import importlib.machinery
+import importlib.util
+import json
+import stat
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+TEMPLATE = Path("@@HOST_ROOT@@/scripts/wtf_adsb_verify_nas.py")
+loader = importlib.machinery.SourceFileLoader("verify_nas_mirror", str(TEMPLATE))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mirror = importlib.util.module_from_spec(spec)
+loader.exec_module(mirror)
+
+
+class MirrorTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.host = Path(temporary.name)
+        self.now = datetime(2026, 12, 22, 12, tzinfo=timezone.utc)
+
+    def snapshot(self, stamp, *, complete=True):
+        path = self.host / "manual-backups" / ("wtf-adsb-coordinated-" + stamp)
+        path.mkdir(parents=True)
+        if complete:
+            (path / "local").mkdir()
+            for name in ("ghost.tar", "site.tar", "images.tar"):
+                (path / name).write_bytes(b"")
+            (path / "bundle.json").write_text(
+                json.dumps({"version": 1, "local": {}, "website": {}, "images": {}})
+            )
+        return path
+
+    def test_selects_latest_completed_snapshot(self):
+        self.snapshot("20261221T120000Z")
+        latest = self.snapshot("20261222T110000Z")
+        self.assertEqual(mirror.latest_snapshot(self.host, self.now), latest)
+
+    def test_newer_incomplete_snapshot_fails(self):
+        self.snapshot("20261221T120000Z")
+        self.snapshot("20261222T110000Z", complete=False)
+        with self.assertRaisesRegex(ValueError, "newer.*incomplete"):
+            mirror.latest_snapshot(self.host, self.now)
+
+    def test_stale_or_future_snapshot_fails(self):
+        root = self.snapshot("20261222T110000Z")
+        for now in (self.now + timedelta(days=11), self.now - timedelta(days=1)):
+            with self.subTest(now=now), self.assertRaisesRegex(ValueError, "stale|future"):
+                mirror.latest_snapshot(self.host, now)
+        self.assertTrue(root.exists())
+
+    def test_ambiguous_snapshot_timestamp_fails(self):
+        self.snapshot("20261222T110000Z")
+        other = self.host / "backups" / "wtf-adsb-coordinated-20261222T110000Z"
+        other.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            mirror.latest_snapshot(self.host, self.now)
+
+    def test_boolean_receipt_version_is_rejected(self):
+        root = self.snapshot("20261222T110000Z")
+        (root / "bundle.json").write_text(
+            json.dumps({"version": True, "local": {}, "website": {}, "images": {}})
+        )
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            mirror.latest_snapshot(self.host, self.now)
+
+    def test_missing_or_symlinked_member_fails(self):
+        root = self.snapshot("20261222T110000Z")
+        (root / "site.tar").unlink()
+        (root / "site.tar").symlink_to(root / "ghost.tar")
+        with self.assertRaisesRegex(ValueError, "invalid member"):
+            mirror.latest_snapshot(self.host, self.now)
+
+    def test_rejects_link_in_local_backup(self):
+        root = self.snapshot("20261222T110000Z")
+        (root / "local/link").symlink_to(root / "ghost.tar")
+        with self.assertRaisesRegex(ValueError, "link or special"):
+            mirror.validate_local_tree(root)
+
+    def test_successful_comparison_is_read_only_and_checksum_based(self):
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0)
+        with (
+            patch.object(Path, "lstat", return_value=info),
+            patch.object(mirror, "validate_local_tree"),
+            patch.object(mirror.subprocess, "run") as run,
+        ):
+            run.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+            mirror.compare(Path("/example/snapshot"), "user@nas:", Path("/root/private-key"))
+        args = run.call_args.args[0]
+        self.assertIn("--dry-run", args)
+        self.assertIn("--checksum", args)
+        self.assertNotIn("--delete", args)
+        self.assertIn("/example/snapshot/bundle.json", args)
+        self.assertEqual(args[-1], "user@nas:")
+
+    def test_difference_or_rsync_failure_fails_without_exposing_output(self):
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0)
+        for code, output in ((0, ">f+++++++++"), (1, "")):
+            with (
+                self.subTest(code=code),
+                patch.object(Path, "lstat", return_value=info),
+                patch.object(mirror, "validate_local_tree"),
+                patch.object(
+                    mirror.subprocess,
+                    "run",
+                    return_value=SimpleNamespace(returncode=code, stdout=output, stderr="private"),
+                ),
+            ):
+                with self.assertRaises(ValueError) as error:
+                    mirror.compare(Path("/example/snapshot"), "user@nas:", Path("/root/private-key"))
+                self.assertNotIn("private", str(error.exception))
+
+    def test_invalid_destination_or_nonprivate_key_fails(self):
+        with self.assertRaisesRegex(ValueError, "destination"):
+            mirror.compare(Path("/example/snapshot"), "user@nas:other", Path("/root/private-key"))
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0)
+        with (
+            patch.object(Path, "lstat", return_value=info),
+            self.assertRaisesRegex(ValueError, "private file"),
+        ):
+            mirror.compare(Path("/example/snapshot"), "user@nas:", Path("/root/private-key"))
+
+
+if __name__ == "__main__":
+    unittest.main()

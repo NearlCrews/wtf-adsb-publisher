@@ -1,0 +1,15 @@
+[Unit]
+Description=Verify the coordinated WTF ADS-B backup on the NAS mirror
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/wtf-adsb-nas-verify.env
+ExecStart=/usr/local/sbin/wtf-adsb-verify-nas --destination ${WTF_ADSB_NAS_DEST} --identity ${WTF_ADSB_NAS_KEY}
+TimeoutStartSec=20min
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes

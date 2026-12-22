@@ -48,6 +48,32 @@ the live engine and publisher images support retained feed suffixes and have
 been verified. The retention image pin is an operator-controlled private file;
 it must be updated only after those exact images pass deployment checks.
 
+## Optional NAS mirror verification
+
+A write-only rsync destination can compare a completed coordinated bundle
+without retrieving it. The rendered `scripts/wtf_adsb_verify_nas.py` performs
+a read-only checksum comparison of the local backup tree, Ghost and site
+archives, image archive, and receipt. It holds the maintenance lock while it
+checks the latest completed bundle, and fails if a newer bundle is incomplete
+or the latest bundle is over ten days old. It does not compare ownership,
+permissions, directory timestamps, hard-link relationships, or remote-only
+files. A successful comparison does not prove an independent restore or an S3
+upload.
+
+If installing the rendered service as root, install its script as a root-owned
+executable at `/usr/local/sbin/wtf-adsb-verify-nas`, and create the root-owned
+mode-0600 `/etc/wtf-adsb-nas-verify.env` with `WTF_ADSB_NAS_DEST` set to an
+existing write-only rsync destination in `user@host:` form and
+`WTF_ADSB_NAS_KEY` set to its absolute root-owned private SSH identity. Review
+the timer so it runs after both the coordinated backup and the host mirror.
+The SSH host key must already be trusted by root. Install and enable the
+rendered service and timer through the host's normal unit installer. A
+[reference installer patch](../deploy/host/nas-verifier-installer.patch) shows
+how this host installs a root-owned script and its units; review and adapt it to
+the actual installer. The rendered observer adds a metric and uses its existing
+local notification path when the optional verifier fails or its status cannot
+be read. Configure a separately verified alert channel for unattended hosts.
+
 ## Optional ultrafeeder shutdown wrapper
 
 For a receiver image whose `telegraf` s6 service uses
