@@ -508,6 +508,38 @@ encodings or derived references have been found. Existing Ghost posts, website
 releases, other consumers, backups, provider caches, and external copies remain
 outside this bundle. This operation alone does not complete privacy erasure.
 
+## Assess a Ghost inventory for a privacy case
+
+`tools/assess_privacy_ghost.py` compares the case with a private Ghost
+inventory and the ownership hints in the coordinated publisher bundle. Keep
+the engine stopped, all publisher jobs drained, the publisher activation hold
+in place, and the source state unchanged from bundle creation. Export Ghost
+with `tools/export_ghost_inventory.py` as described below. Use the same case
+and producer files used to stage the bundle, and use a new private destination:
+
+```sh
+.venv/bin/python tools/assess_privacy_ghost.py --producer /private/engine-state/engine.sqlite3 --staged-producer /private/producer-staging/engine.sqlite3 --source-state /private/publisher-state --publisher-hold /private/control/activation.hold --bundle /private/bundles/case-001 --case /private/case/case.json --inventory /private/inventory/ghost-inventory.json --destination /private/assessments/case-001
+```
+
+The tool rechecks producer history, current and recognized historical ledger
+records, bundle checksums, and the source state. It reports posts and pages
+with case terms or identifiers, ownership candidates, and claims with no
+candidate. An exact post match requires the recorded Ghost ID, slug, and owner
+tag; conflicting claims prevent an exact match. An unmatched claim is not
+proof that a post was erased. The resulting `assessment.json` is **sensitive**
+and must remain private. It is not permission to change or delete a post.
+
+The Ghost inventory compares both posts and pages across repeated reads, but
+it is not an atomic database snapshot and can become stale. Revalidate any
+action against current Ghost state. The assessment scans selected
+representations of case terms and identifiers in exported post and page data;
+it does not cover every encoding, Ghost revisions, media, static releases,
+backups, provider caches, or external copies. A passing assessment does not
+prove erasure. Inventories are limited to 256 MiB and 50,000 items. The
+assessment permits at most 1,000 scanned case identifiers, 5 million claim
+comparisons, and 100,000 candidates. This tool expects the default
+`inbox.sqlite3` and `budget.sqlite3` state paths.
+
 ## Offline local feed retention
 
 `tools/compact_local_feed.py` is an operator-run coordinator for an engine and

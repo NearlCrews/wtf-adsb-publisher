@@ -24,13 +24,25 @@ def export(client, *, at=None):
     """Posts and pages with the counts needed to check them; as_of follows the last read."""
 
     def state(items):
-        return {item["id"]: (item.get("slug"), item.get("status"), item.get("updated_at")) for item in items}
+        if not isinstance(items, list):
+            raise GhostError("Invalid Ghost inventory")
+        indexed = {}
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
+                raise GhostError("Invalid Ghost inventory item")
+            if item["id"] in indexed:
+                raise GhostError("Duplicate Ghost inventory item")
+            indexed[item["id"]] = item
+        return indexed
 
     posts = client.inventory()
     page_items = client.pages()
-    # A post created, removed or changed while pages were read would make the export inconsistent.
+    # Compare both collections in full, not just update tokens: pages and
+    # related tag or author data can also change during an export.
     if state(client.inventory()) != state(posts):
         raise GhostError("Ghost posts changed during the export")
+    if state(client.pages()) != state(page_items):
+        raise GhostError("Ghost pages changed during the export")
     slugs = Counter(item.get("slug") for item in [*posts, *page_items])
     return {
         "schema_version": SCHEMA_VERSION,

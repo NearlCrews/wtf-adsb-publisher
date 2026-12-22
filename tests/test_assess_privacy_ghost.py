@@ -1,0 +1,182 @@
+"""Ghost assessment binds the selected case to held state and a complete inventory."""
+
+import json
+import unittest
+from unittest.mock import Mock, patch
+
+import test_privacy_publisher as publisher_tests
+
+from tools import assess_privacy_ghost as assessment
+from tools.export_ghost_inventory import export
+from wtf_adsb_publisher import public_events
+
+MARKER = publisher_tests.MARKER
+
+
+class PrivacyGhostAssessmentTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = publisher_tests.PublisherPrivacyTests(
+            "test_bundle_preserves_unrelated_history_and_budget_and_holds_every_reader"
+        )
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.stage()
+        f = self.fixture
+        (f.root / "case").mkdir(mode=0o700)
+        (f.root / "inventory").mkdir(mode=0o700)
+        self.case = f.root / "case/case.json"
+        public_events.write_json_atomic(
+            self.case, {"event_ids": [f.ledger_fixture.fixture.target], "terms": [MARKER]}, private=True
+        )
+        ownership = json.loads((f.destination / "ghost-ownership.json").read_text())["records"][0]
+        claim = ownership["claims"][0]
+        self.post = {
+            "id": claim["ghost_id"],
+            "slug": claim["path"].strip("/").split("/")[-1],
+            "status": "published",
+            "updated_at": "2026-12-22T12:00:00Z",
+            "html": "target " + MARKER,
+            "tags": [{"name": ownership["owner_tag"]}],
+        }
+        self.page = {
+            "id": "222222222222222222222222",
+            "slug": "about",
+            "status": "published",
+            "updated_at": "2026-12-22T12:00:00Z",
+            "html": "related " + MARKER,
+            "tags": [],
+        }
+        client = Mock(inventory=Mock(return_value=[self.post]), pages=Mock(return_value=[self.page]))
+        self.inventory = f.root / "inventory/ghost-inventory.json"
+        self.write_inventory(export(client, at="2026-12-22T12:00:00Z"))
+        parent = f.root / "assessment-output"
+        parent.mkdir(mode=0o700)
+        self.destination = parent / "held"
+
+    def write_inventory(self, value):
+        public_events.write_json_atomic(self.inventory, value, private=True)
+
+    def assess(self):
+        f, producer = self.fixture, self.fixture.ledger_fixture.fixture
+        return assessment.assess(
+            producer.source,
+            producer.staged_producer,
+            f.state,
+            f.hold,
+            f.destination,
+            self.case,
+            self.inventory,
+            self.destination,
+        )
+
+    def test_matches_owned_post_and_reports_page_reference_without_modifying_sources(self):
+        source = self.fixture.state / "ledger.json"
+        original = source.read_bytes()
+        result = self.assess()
+        self.assertEqual(result, {"held": True, "candidates": 1, "references": 2, "unmatched_claims": 0})
+        path = self.destination / "assessment.json"
+        saved = json.loads(path.read_text())
+        self.assertTrue(saved["sensitive"] and saved["held"])
+        self.assertTrue(saved["candidates"][0]["exact_post_match"])
+        self.assertEqual({item["collection"] for item in saved["references"]}, {"posts", "pages"})
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_partial_match_and_unmatched_claims_are_not_exact(self):
+        ownership = [
+            {
+                "record_id": "a",
+                "owner_tag": "#autopilot-a",
+                "claims": [
+                    {"path": "/stories/first/", "ghost_id": "a" * 24, "released": True},
+                    {"path": "/stories/missing/", "ghost_id": "b" * 24, "released": True},
+                ],
+            }
+        ]
+        item = {**self.post, "id": "c" * 24, "slug": "first", "tags": []}
+        candidates, _, unmatched = assessment._assessment(ownership, [item], [], [MARKER], [])
+        self.assertFalse(candidates[0]["exact_post_match"])
+        self.assertEqual(unmatched, [{"record_id": "a", "claim": 2}])
+
+    def test_page_cannot_be_an_exact_post_match(self):
+        ownership = json.loads((self.fixture.destination / "ghost-ownership.json").read_text())["records"]
+        candidates, _, _ = assessment._assessment(ownership, [], [self.post], [MARKER], [])
+        self.assertFalse(candidates[0]["exact_post_match"])
+
+    def test_conflicting_partial_record_claim_blocks_exact_match(self):
+        ownership = json.loads((self.fixture.destination / "ghost-ownership.json").read_text())["records"]
+        first = ownership[0]
+        ownership.append(
+            {
+                "record_id": "other",
+                "owner_tag": "#autopilot-other",
+                "claims": [{"path": "/stories/other/", "ghost_id": self.post["id"], "released": True}],
+            }
+        )
+        candidates, _, _ = assessment._assessment(ownership, [self.post], [], [MARKER], [])
+        claimed = next(item for item in candidates if item["record_id"] == first["record_id"])
+        self.assertFalse(claimed["exact_post_match"])
+        self.assertTrue(claimed["conflicting_record_claims"])
+
+    def test_incomplete_or_tampered_inventory_is_refused(self):
+        value = json.loads(self.inventory.read_text())
+        for changed in ({**value, "complete": False}, {**value, "total": 3}, {**value, "total": True}):
+            with self.subTest(changed=changed["total"]):
+                self.write_inventory(changed)
+                with self.assertRaises(ValueError):
+                    self.assess()
+                self.assertFalse(self.destination.exists())
+
+    def test_comparison_limit_refuses_without_creating_output(self):
+        with (
+            patch.object(assessment, "MAX_COMPARISONS", 1),
+            self.assertRaisesRegex(ValueError, "comparison exceeds"),
+        ):
+            self.assess()
+        self.assertFalse(self.destination.exists())
+
+    def test_wrong_case_and_changed_publisher_state_are_refused(self):
+        f = self.fixture
+        other = f.ledger_fixture.fixture.other
+        public_events.write_json_atomic(self.case, {"event_ids": [other], "terms": [MARKER]}, private=True)
+        with self.assertRaises(ValueError):
+            self.assess()
+        public_events.write_json_atomic(
+            self.case, {"event_ids": [f.ledger_fixture.fixture.target], "terms": [MARKER]}, private=True
+        )
+        public_events.write_json_atomic(f.state / "entities.json", {"changed": True}, private=True)
+        with self.assertRaisesRegex(ValueError, "state differs"):
+            self.assess()
+        self.assertFalse(self.destination.exists())
+
+    def test_tampered_ownership_is_refused(self):
+        path = self.fixture.destination / "ghost-ownership.json"
+        changed = json.loads(path.read_text())
+        changed["records"] = []
+        public_events.write_json_atomic(path, changed, private=True)
+        with self.assertRaisesRegex(ValueError, "ownership differs"):
+            self.assess()
+        self.assertFalse(self.destination.exists())
+
+    def test_removed_hold_prevents_publication(self):
+        original = assessment._assessment
+
+        def remove_hold(*args):
+            result = original(*args)
+            self.fixture.hold.unlink()
+            return result
+
+        with patch.object(assessment, "_assessment", side_effect=remove_hold), self.assertRaises(OSError):
+            self.assess()
+        self.assertFalse(self.destination.exists())
+
+    def test_export_rejects_duplicate_ids_across_posts_and_pages(self):
+        changed = json.loads(self.inventory.read_text())
+        changed["pages"][0]["id"] = changed["posts"][0]["id"]
+        self.write_inventory(changed)
+        with self.assertRaisesRegex(ValueError, "identity is invalid"):
+            self.assess()
+
+
+if __name__ == "__main__":
+    unittest.main()
