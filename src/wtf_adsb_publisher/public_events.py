@@ -1744,6 +1744,12 @@ def new_ledger(available_from):
     return {"schema_version": VERSION, "available_from": _date(available_from), "records": []}
 
 
+def refuse_staged_ledger(value):
+    """A held privacy recovery ledger cannot be used for publication."""
+    if isinstance(value, dict) and "privacy_ledger_staging" in value:
+        raise ValueError("A staged privacy ledger cannot be used before coordinated recovery")
+
+
 def _last_operation(record):
     created = _instant(record.get("created_at"))
     updated = _instant(record.get("updated_at"))
@@ -1761,6 +1767,7 @@ def _last_operation(record):
 
 
 def _validate_header(ledger):
+    refuse_staged_ledger(ledger)
     if (
         not isinstance(ledger, dict)
         or type(ledger.get("schema_version")) is not int
@@ -2961,7 +2968,9 @@ def loads_strict(text):
 
 
 def read_json(path):
-    return loads_strict(Path(path).read_text())
+    value = loads_strict(Path(path).read_text())
+    refuse_staged_ledger(value)
+    return value
 
 
 def load_config(path):

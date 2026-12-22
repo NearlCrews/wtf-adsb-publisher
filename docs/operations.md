@@ -421,6 +421,53 @@ coordinated handling and independent verification.
 Exclusions on built-in inputs do not cover third-party inputs or receiver-side
 copies.
 
+## Stage a publisher ledger for privacy removal
+
+`tools/stage_privacy_ledger.py` prepares a separately held ledger for the same
+event IDs used in producer staging. It verifies the held producer against the
+stopped original and traces selected findings through current and historical
+ledger bindings. Legacy sources are matched only when their receiver identity
+is unambiguous. The tool refuses a finding shared with an unselected producer
+event, a selected event with an unselected replacement, a cross-stream binding,
+a record with revisions outside the case, or a retained record that still
+refers to a selected story or case identifier.
+Selecting one observation can remove several whole ledger records and their
+revision histories, so the case scope must cover those records.
+
+Fence and drain all publisher jobs, stop the engine, and stage the producer
+first. Use the same private case file as the producer stage, a new private
+destination outside the source directories, and private operator-owned inputs:
+
+```sh
+.venv/bin/python tools/stage_privacy_ledger.py --producer /private/engine-state/engine.sqlite3 --staged-producer /private/producer-staging/engine.sqlite3 --ledger /private/publisher-state/ledger.json --case /private/case/case.json --destination /private/ledger-staging
+```
+
+The tool checks the producer and ledger locks, validates the source ledger,
+checks for concurrent changes, and writes `ledger.json`, `receipt.json`, and
+`ghost-ownership.json`. The ledger is limited to 256 MiB; the destination
+filesystem needs three times its size plus 256 MiB of free space. The receipt
+binds the staged files to the held producer and original ledger using
+checksums, which detect accidental changes but do not authenticate their
+source. Linux `renameat2` is required for no-replace publication.
+
+The staged ledger has a `privacy_ledger_staging` marker. Current publisher
+readers, ledger validation, staging, and publication refuse a marked ledger;
+older versions do not. Do not remove the marker or install the ledger as live
+state. The separately held Ghost ownership file is **sensitive**: it retains
+record IDs, historical paths, post IDs, and ownership tags from the removed
+records. Its claims are hints from the ledger, not a current Ghost inventory or
+permission to alter posts. It must itself be included in later cleanup. No
+Ghost or website requests are made by this staging tool.
+
+The output scan covers selected byte representations, not every encoding or
+derived reference. Publisher status and writer state, Ghost, static releases,
+other consumers, backups, and external copies still need coordinated handling.
+The original ledger remains unchanged, although its lock file may be created.
+Opening the original producer may update its SQLite shared-memory index. An
+interruption can leave a private
+`.privacy-ledger-*` directory, and temporary files, swap, and filesystem blocks
+may retain case data. This is not complete privacy erasure.
+
 ## Offline local feed retention
 
 `tools/compact_local_feed.py` is an operator-run coordinator for an engine and

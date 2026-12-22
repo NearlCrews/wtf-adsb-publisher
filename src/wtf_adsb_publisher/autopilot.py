@@ -58,6 +58,7 @@ def require_story_scheme(ledger):
     That ledger belongs to the code that wrote it: this code cannot project its
     records, yet stage() would add new records to it on every pass.
     """
+    public.refuse_staged_ledger(ledger)
     older = sum(
         isinstance(record, dict)
         and isinstance(record.get("editorial"), dict)
@@ -1102,6 +1103,7 @@ def stage(ledger, candidates, *, at, inputs=NO_INPUTS):
     watchlist entry links (StoryInputs). A story that cannot be written
     now is listed under `editorial_failures`, and the next pass tries again.
     """
+    public.refuse_staged_ledger(ledger)
     rejected, changed, failures = 0, 0, []
     index = _Index(ledger["records"])
     related_index = RelatedIndex(ledger)
@@ -1569,6 +1571,7 @@ def publish(ledger, client, *, persist, at=None, validate_post=None):
     another slug is drafted and never posted twice. Ghost meta fields, the topic
     tag and the prose block follow the story; an owner's edits to them stay.
     """
+    public.refuse_staged_ledger(ledger)
     at = public.stamp(at)
     posts = client.inventory()
     by_slug = {post["slug"]: post for post in posts}
