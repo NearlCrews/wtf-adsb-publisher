@@ -221,6 +221,54 @@ cannot prove erasure. A privacy request still needs coordinated removal and
 verification across the producer,
 publisher, Ghost, static releases, backups, and external copies.
 
+## Stage an inbox for privacy removal
+
+`tools/stage_privacy_inbox.py` creates a separate, held inbox copy for the
+specified events. It copies a consistent SQLite snapshot into memory, removes
+those events' materialized observations, and writes a compacted database. An
+entire observation can include multiple findings or aircraft; verify the scope
+before selecting it. Each selected event receives a locally staged privacy
+tombstone and a durable publication hold. A private provenance table records
+whether the source already contained a producer-issued privacy retraction; a
+local staging action is not a producer-issued retraction. Unrelated records are
+preserved.
+
+The tool refuses unrecognized schema objects, source databases over 1 GiB, and
+any copy where the supplied terms still match or the scan has unresolved
+entries. The source inbox and its directory, the case directory, and the
+destination directory must be owned by the operator and private. A previously
+staged copy cannot be used as the source; list all selected events in one case.
+The destination must be new, outside the source inbox directory, and free of the
+case terms in its path. Paths cannot contain symbolic links or parent traversal,
+and case JSON cannot contain duplicate object keys.
+
+Create a mode-0600 JSON case file in a private directory with this shape, using
+actual event IDs and terms for the case:
+
+```json
+{"event_ids":["00000000-0000-4000-8000-000000000002"],"terms":["synthetic-example"]}
+```
+
+Run the operator tool with the checkout's virtual environment:
+
+```sh
+.venv/bin/python tools/stage_privacy_inbox.py --source /private/state/inbox.sqlite3 --case /private/case/case.json --destination /private/staging/inbox.sqlite3
+```
+
+The tool prints counts only. Its output deliberately retains event UUIDs and
+continuity metadata; if a supplied term matches those values, it refuses the
+copy. It does not modify the source or manufacture a producer feed change. The
+scan covers selected byte representations and cannot prove absence of
+transformed or unlisted data. Do not install the staged copy as live state:
+producer history, feed batches, the ledger, Ghost, static releases, other
+consumers, backups, and external copies still need coordinated handling. The
+source database and any previous backups remain unchanged. The operation may
+create or update the inbox lock and SQLite shared-memory index. A failed or
+interrupted stage can leave a private `.privacy-inbox-*` file, and temporary
+files, SQLite memory, swap, or filesystem blocks may retain data. Include those
+locations in the case review.
+This tool is not a complete privacy erasure procedure.
+
 ## Offline local feed retention
 
 `tools/compact_local_feed.py` is an operator-run coordinator for an engine and
