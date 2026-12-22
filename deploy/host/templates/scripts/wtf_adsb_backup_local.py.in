@@ -1,0 +1,13 @@
+#!@@PUBLISHER_ROOT@@/.venv/bin/python
+"""Run the shared offline backup utility with this host's two checkouts."""
+
+import runpy
+import sys
+from pathlib import Path
+
+ENGINE = Path("@@ENGINE_ROOT@@")
+PUBLISHER = Path("@@PUBLISHER_ROOT@@")
+sys.path[:0] = [str(ENGINE / "src"), str(PUBLISHER / "src"), str(PUBLISHER)]
+
+if __name__ == "__main__":
+    runpy.run_path(str(PUBLISHER / "tools/backup_local_state.py"), run_name="__main__")

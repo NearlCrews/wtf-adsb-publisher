@@ -1,0 +1,485 @@
+"""Offline recovery drill for the engine file output and publisher inbox."""
+
+import importlib.util
+import json
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+ENGINE = Path("@@ENGINE_ROOT@@")
+PUBLISHER = Path("@@PUBLISHER_ROOT@@")
+sys.path[:0] = [str(ENGINE / "src"), str(PUBLISHER / "src"), str(PUBLISHER)]
+
+wire = importlib.import_module("wtf_adsb_engine.wire")
+FileOutput = importlib.import_module("wtf_adsb_engine.builtins.io").FileOutput
+Context = importlib.import_module("wtf_adsb_engine.plugin_api.v1").Context
+Observation = importlib.import_module("wtf_adsb_engine.plugin_api.v1").Observation
+state_lock = importlib.import_module("wtf_adsb_engine.runtime").state_lock
+Store = importlib.import_module("wtf_adsb_engine.storage").Store
+checkpoint = importlib.import_module("wtf_adsb_publisher.checkpoint")
+ingest = importlib.import_module("wtf_adsb_publisher.ingest")
+public_events = importlib.import_module("wtf_adsb_publisher.public_events")
+backup = importlib.import_module("tools.backup_local_state")
+recover_spec = importlib.util.spec_from_file_location(
+    "maintenance_recover", "@@HOST_ROOT@@/scripts/wtf_adsb_maintenance_recover.py"
+)
+maintenance_recover = importlib.util.module_from_spec(recover_spec)
+recover_spec.loader.exec_module(maintenance_recover)
+
+spec = importlib.util.spec_from_file_location("retention", PUBLISHER / "tools/compact_local_feed.py")
+retention = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(retention)
+
+NOW = 1791150000
+HEALTH = {
+    "ready": True,
+    "complete": True,
+    "mode": "live",
+    "last_receiver_poll": NOW,
+    "analysis_watermark": NOW,
+}
+
+
+class ServiceRecoveryTests(unittest.TestCase):
+    def test_only_previously_running_services_are_started_and_waited_for(self):
+        with patch.object(maintenance_recover.subprocess, "run") as run:
+            maintenance_recover.restart_services({"engine": True, "discoveries": False})
+        command = run.call_args.args[0]
+        self.assertEqual(command[-1:], ["engine"])
+        self.assertIn("--wait", command)
+        self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_services_that_were_stopped_stay_stopped(self):
+        with patch.object(maintenance_recover.subprocess, "run") as run:
+            maintenance_recover.restart_services({"engine": False, "discoveries": False})
+        run.assert_not_called()
+
+    def test_recovery_does_not_interrupt_an_active_maintenance_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            owner = Path(directory) / "owner.lock"
+            with (
+                patch.object(maintenance_recover, "OWNER_LOCK", owner),
+                patch.object(maintenance_recover.jobs, "load_config", return_value={}),
+                patch.object(maintenance_recover.jobs, "Runner"),
+                patch.object(maintenance_recover.fence, "recover") as recover,
+                patch.object(maintenance_recover.ghost_restore, "cleanup") as cleanup,
+                maintenance_recover.jobs.locked(owner),
+                self.assertRaises(maintenance_recover.jobs.Busy),
+            ):
+                maintenance_recover.main()
+            recover.assert_not_called()
+            cleanup.assert_not_called()
+
+
+def deliver(store, directory, cursor, timestamp):
+    batch, artifact = store.next_envelope(cursor)
+    state = store.state()
+    manifest = {
+        "schema": "wtf-adsb.manifest",
+        "schema_version": wire.VERSION,
+        "profile": wire.PROFILE,
+        "stream_id": state["stream_id"],
+        "generation": state["generation"],
+        "head_sequence": state["head_sequence"],
+        "first_sequence": 1,
+        "updated_at": wire.utc(timestamp),
+        "health": HEALTH,
+        "batches": [],
+    }
+    FileOutput({"directory": str(directory)}).deliver(
+        artifact + b"\n", manifest, Context("files", directory, "test", timestamp)
+    )
+    return batch["sequence_end"]
+
+
+class RecoveryDrill(unittest.TestCase):
+    def test_consistent_backup_catches_up_and_rejects_an_older_feed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            live, backup, restored = (root / name for name in ("live", "backup", "restored"))
+            store = Store(live / "engine" / "engine.sqlite3", synthetic=True)
+            feed = live / "feed"
+            inbox = live / "publisher" / "inbox.sqlite3"
+            source = json.loads((ENGINE / "examples/change-batch.example.json").read_text())
+            observation = source["changes"][0]["observation"]
+            store.commit("input", 1, [Observation("stable", observation)], HEALTH, timestamp=NOW)
+            cursor = deliver(store, feed, 0, NOW)
+            original = ingest.ingest_directory(feed, inbox, allow_synthetic=True)
+            self.assertEqual(original["cursor"], cursor)
+
+            # All writers are stopped and all database connections closed here.
+            shutil.copytree(live, backup)
+            observation["group"]["events"][0]["hits"] += 1
+            store.commit(
+                "input",
+                2,
+                [Observation("stable", observation)],
+                HEALTH,
+                timestamp=NOW + 1,
+            )
+            cursor = deliver(store, feed, cursor, NOW + 1)
+            current = ingest.ingest_directory(feed, inbox, allow_synthetic=True)
+
+            shutil.copytree(backup, restored)
+            restored_store = Store(restored / "engine" / "engine.sqlite3", synthetic=True)
+            self.assertEqual(restored_store.state()["stream_id"], store.state()["stream_id"])
+            self.assertEqual(restored_store.state()["generation"], store.state()["generation"])
+            restored_inbox = restored / "publisher" / "inbox.sqlite3"
+            caught_up = ingest.ingest_directory(feed, restored_inbox, allow_synthetic=True)
+            self.assertEqual(caught_up, current)
+            self.assertEqual(
+                caught_up["observations"][0]["event_id"],
+                original["observations"][0]["event_id"],
+            )
+
+            # An advanced consumer must refuse the older producer snapshot.
+            with self.assertRaisesRegex(ValueError, "rolled back"):
+                ingest.ingest_directory(restored / "feed", restored_inbox, allow_synthetic=True)
+            self.assertFalse(ingest.read_state(restored_inbox)["health"]["ready"])
+
+            # Replaying identical input from the coordinated producer snapshot
+            # preserves both the assigned IDs and the delivered bytes.
+            restored_store.commit(
+                "input",
+                2,
+                [Observation("stable", observation)],
+                HEALTH,
+                timestamp=NOW + 1,
+            )
+            restored_feed = restored / "feed"
+            restored_cursor = deliver(restored_store, restored_feed, original["cursor"], NOW + 1)
+            self.assertEqual(restored_cursor, cursor)
+            self.assertEqual(
+                (restored_feed / "manifest.json").read_bytes(),
+                (feed / "manifest.json").read_bytes(),
+            )
+            for path in (feed / "batches").iterdir():
+                self.assertEqual(
+                    (restored_feed / "batches" / path.name).read_bytes(),
+                    path.read_bytes(),
+                )
+            self.assertEqual(
+                ingest.ingest_directory(restored_feed, restored_inbox, allow_synthetic=True),
+                current,
+            )
+
+            event = current["observations"][0]["event_id"]
+            store.retract(event, "invalid_evidence", timestamp=NOW + 2)
+            restored_store.retract(event, "invalid_evidence", timestamp=NOW + 2)
+            deliver(store, feed, cursor, NOW + 2)
+            deliver(restored_store, restored_feed, restored_cursor, NOW + 2)
+            live_result = ingest.ingest_directory(feed, inbox, allow_synthetic=True)
+            restored_result = ingest.ingest_directory(restored_feed, restored_inbox, allow_synthetic=True)
+            self.assertEqual(restored_result, live_result)
+            self.assertEqual(restored_result["observations"], [])
+            self.assertEqual(restored_result["retractions"][0]["event_id"], event)
+
+
+class RetentionDrill(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.state = self.root / "engine"
+        self.feed = self.root / "feed"
+        self.inbox = self.root / "publisher" / "inbox.sqlite3"
+        self.checkpoint = self.root / "checkpoint"
+        self.receipt = self.root / "receipts" / "retention.json"
+        self.store = Store(self.state / "engine.sqlite3", synthetic=True)
+        source = json.loads((ENGINE / "examples/change-batch.example.json").read_text())
+        observation = source["changes"][0]["observation"]
+        cursor = 0
+        self.store.cursor("files")
+        for sequence in range(1, 5):
+            self.store.commit(
+                "input",
+                sequence,
+                [Observation("stable", observation)],
+                HEALTH,
+                timestamp=NOW + sequence,
+            )
+            cursor = deliver(self.store, self.feed, cursor, NOW + sequence)
+            self.store.acknowledged("files", cursor)
+            observation["group"]["events"][0]["hits"] += 1
+        self.expected = ingest.ingest_directory(self.feed, self.inbox, allow_synthetic=True)
+        checkpoint.create(self.inbox, self.feed, self.checkpoint)
+
+    def compact(self):
+        return retention.compact(
+            self.state,
+            self.feed,
+            "files",
+            [(self.inbox, self.checkpoint)],
+            keep=2,
+            receipt_path=self.receipt,
+        )
+
+    def test_local_backup_restores_matching_engine_feed_and_publisher(self):
+        public_events.write_json_atomic(
+            self.inbox.parent / "ledger.json", public_events.new_ledger("2026-10-01"), private=True
+        )
+        extra = self.root / "artifacts"
+        extra.mkdir()
+        (extra / "receipt.json").write_text('{"status": "saved"}')
+        destination, restored = self.root / "backup", self.root / "restored"
+        state = backup.capture(
+            self.state,
+            self.feed,
+            self.inbox.parent,
+            self.inbox,
+            self.checkpoint,
+            {"artifacts": extra},
+            destination,
+            output="files",
+        )
+        self.assertEqual(state["cursor"], self.expected["cursor"])
+        self.assertEqual(backup.inspect(destination), state)
+        self.assertEqual(backup.restore(destination, restored), state)
+        self.assertEqual(ingest.read_state(restored / "publisher/inbox.sqlite3"), self.expected)
+        with self.assertRaisesRegex(ValueError, "must not exist"):
+            backup.restore(destination, restored)
+        (restored / "artifacts/receipt.json").write_text("changed")
+        with self.assertRaisesRegex(ValueError, "differs from its receipt"):
+            backup.inspect(restored)
+
+    def test_local_backup_refuses_active_engine_and_nested_destination(self):
+        with state_lock(self.state), self.assertRaisesRegex(ValueError, "Another engine"):
+            backup.capture(
+                self.state,
+                self.feed,
+                self.inbox.parent,
+                self.inbox,
+                self.checkpoint,
+                {},
+                self.root / "backup",
+                output="files",
+            )
+        with self.assertRaisesRegex(ValueError, "separate"):
+            backup.capture(
+                self.state,
+                self.feed,
+                self.inbox.parent,
+                self.inbox,
+                self.checkpoint,
+                {},
+                self.state / "backup",
+                output="files",
+            )
+
+    def test_local_backup_preserves_undelivered_engine_changes_for_replay(self):
+        public_events.write_json_atomic(
+            self.inbox.parent / "ledger.json", public_events.new_ledger("2026-10-01"), private=True
+        )
+        source = json.loads((ENGINE / "examples/change-batch.example.json").read_text())
+        observation = source["changes"][0]["observation"]
+        observation["group"]["events"][0]["hits"] += 9
+        self.store.commit("input", 5, [Observation("stable", observation)], HEALTH, timestamp=NOW + 5)
+        destination = self.root / "backup"
+        state = backup.capture(
+            self.state,
+            self.feed,
+            self.inbox.parent,
+            self.inbox,
+            self.checkpoint,
+            {},
+            destination,
+            output="files",
+        )
+        self.assertEqual((state["cursor"], state["feed_head"], state["engine_head"]), (4, 4, 5))
+        restored = self.root / "restored"
+        self.assertEqual(backup.restore(destination, restored), state)
+        restored_store = Store(restored / "engine/engine.sqlite3", synthetic=True)
+        self.assertEqual(deliver(restored_store, restored / "feed", 4, NOW + 5), 5)
+        result = ingest.ingest_directory(
+            restored / "feed", restored / "publisher/inbox.sqlite3", allow_synthetic=True
+        )
+        self.assertEqual((result["cursor"], result["observations"][0]["revision"]), (5, 5))
+        self.assertEqual(self.compact(), {"removed": 2, "first_sequence": 3})
+        self.assertEqual(deliver(self.store, self.feed, 4, NOW + 5), 5)
+        self.assertEqual(ingest.ingest_directory(self.feed, self.inbox, allow_synthetic=True)["cursor"], 5)
+        self.assertEqual(wire.loads(wire.read_file(self.feed, "manifest.json"))["first_sequence"], 3)
+
+    def test_backup_database_inspection_preserves_committed_wal_files(self):
+        source = self.root / "source.sqlite3"
+        with closing(sqlite3.connect(source)) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE data(value TEXT)")
+            db.execute("INSERT INTO data VALUES ('committed')")
+            db.commit()
+            snapshot = self.root / "sqlite-copy"
+            snapshot.mkdir()
+            for suffix in ("", "-wal", "-shm"):
+                shutil.copy2(Path(str(source) + suffix), snapshot / (source.name + suffix))
+        copied = snapshot / source.name
+        before = {path.name: path.read_bytes() for path in snapshot.iterdir()}
+        with backup._inspectable_database(copied) as (checked, immutable):
+            self.assertFalse(immutable)
+            with closing(sqlite3.connect(checked)) as db:
+                self.assertEqual(db.execute("SELECT value FROM data").fetchone(), ("committed",))
+        self.assertEqual({path.name: path.read_bytes() for path in snapshot.iterdir()}, before)
+
+    def test_empty_wal_and_shared_memory_do_not_require_a_database_copy(self):
+        database = self.root / "empty-wal.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("CREATE TABLE data(value TEXT)")
+            db.execute("INSERT INTO data VALUES ('committed')")
+        Path(str(database) + "-wal").write_bytes(b"")
+        Path(str(database) + "-shm").write_bytes(b"index")
+        with backup._inspectable_database(database) as (checked, immutable):
+            self.assertTrue(immutable)
+            self.assertEqual(checked, database)
+            with closing(sqlite3.connect(checked.as_uri() + "?immutable=1", uri=True)) as db:
+                self.assertEqual(db.execute("SELECT value FROM data").fetchone(), ("committed",))
+
+    def test_compaction_and_checkpoint_restore_preserve_continuity(self):
+        self.assertEqual(self.compact(), {"removed": 2, "first_sequence": 3})
+        manifest = wire.loads(wire.read_file(self.feed, "manifest.json"))
+        self.assertEqual([entry["sequence_start"] for entry in manifest["batches"]], [3, 4])
+        self.assertEqual(len(list((self.feed / "batches").iterdir())), 2)
+        self.assertEqual(
+            ingest.ingest_directory(self.feed, self.inbox, allow_synthetic=True),
+            self.expected,
+        )
+        fresh = self.root / "fresh.sqlite3"
+        with self.assertRaisesRegex(ValueError, "sequence gap"):
+            ingest.ingest_directory(self.feed, fresh, allow_synthetic=True)
+        restored = self.root / "restored.sqlite3"
+        checkpoint.restore(self.checkpoint, self.feed, restored, allow_synthetic=True)
+        self.assertEqual(
+            ingest.ingest_directory(self.feed, restored, allow_synthetic=True),
+            self.expected,
+        )
+        source = json.loads((ENGINE / "examples/change-batch.example.json").read_text())
+        next_observation = source["changes"][0]["observation"]
+        next_observation["group"]["events"][0]["hits"] += 4
+        self.store.commit(
+            "input",
+            5,
+            [Observation("stable", next_observation)],
+            HEALTH,
+            timestamp=NOW + 5,
+        )
+        cursor = deliver(self.store, self.feed, 4, NOW + 5)
+        self.store.acknowledged("files", cursor)
+        live = ingest.ingest_directory(self.feed, self.inbox, allow_synthetic=True)
+        self.assertEqual(live["cursor"], 5)
+        self.assertEqual(live["observations"][0]["revision"], 5)
+        self.assertEqual(ingest.ingest_directory(self.feed, restored, allow_synthetic=True), live)
+
+    def test_compaction_fails_closed_if_writer_is_running_or_batch_is_changed(self):
+        with (
+            state_lock(self.state),
+            self.assertRaisesRegex(ValueError, "Another engine"),
+        ):
+            self.compact()
+        with (
+            ingest.inbox_lock(self.inbox),
+            self.assertRaisesRegex(ValueError, "Another importer"),
+        ):
+            self.compact()
+        manifest = wire.loads(wire.read_file(self.feed, "manifest.json"))
+        (self.feed / manifest["batches"][0]["path"]).write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "missing or changed"):
+            self.compact()
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(wire.loads(wire.read_file(self.feed, "manifest.json"))["first_sequence"], 1)
+
+    def test_compaction_refuses_a_delivery_cursor_that_differs_from_the_feed(self):
+        with closing(sqlite3.connect(self.state / "engine.sqlite3")) as db, db:
+            db.execute("UPDATE deliveries SET cursor=3 WHERE name='files'")
+        with self.assertRaisesRegex(ValueError, "cursor differs"):
+            self.compact()
+        self.assertFalse(self.receipt.exists())
+
+    def test_slowest_consumer_checkpoint_limits_the_retired_prefix(self):
+        manifest = wire.loads(wire.read_file(self.feed, "manifest.json"))
+        older_feed = self.root / "older-feed"
+        older_feed.mkdir()
+        older_manifest = {
+            **manifest,
+            "head_sequence": 1,
+            "batches": manifest["batches"][:1],
+        }
+        batch = older_manifest["batches"][0]
+        wire.atomic_bytes(older_feed / batch["path"], wire.read_file(self.feed, batch["path"]))
+        wire.atomic_bytes(older_feed / "manifest.json", wire.canonical(older_manifest))
+        slow_inbox = self.root / "slow.sqlite3"
+        ingest.ingest_directory(older_feed, slow_inbox, allow_synthetic=True)
+        slow_checkpoint = self.root / "slow-checkpoint"
+        checkpoint.create(slow_inbox, self.feed, slow_checkpoint)
+        result = retention.compact(
+            self.state,
+            self.feed,
+            "files",
+            [(self.inbox, self.checkpoint), (slow_inbox, slow_checkpoint)],
+            keep=2,
+            receipt_path=self.receipt,
+        )
+        self.assertEqual(result, {"removed": 1, "first_sequence": 2})
+        self.assertEqual(
+            ingest.ingest_directory(self.feed, slow_inbox, allow_synthetic=True),
+            self.expected,
+        )
+
+    def test_compaction_refuses_a_consumer_with_changed_batch_history(self):
+        with closing(sqlite3.connect(self.inbox)) as db, db:
+            db.execute("UPDATE feed_batches SET sha256=?", ("a" * 64,))
+        with self.assertRaisesRegex(ValueError, "Consumer inventory differs"):
+            self.compact()
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(wire.loads(wire.read_file(self.feed, "manifest.json"))["first_sequence"], 1)
+
+    def test_interrupted_deletion_resumes_from_durable_receipt(self):
+        original_remove = retention._remove_batch
+        calls = 0
+
+        def interrupt_after_one(feed, entry):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("interrupted")
+            original_remove(feed, entry)
+
+        with (
+            patch.object(retention, "_remove_batch", side_effect=interrupt_after_one),
+            self.assertRaisesRegex(OSError, "interrupted"),
+        ):
+            self.compact()
+        self.assertTrue(self.receipt.exists())
+        self.assertEqual(wire.loads(wire.read_file(self.feed, "manifest.json"))["first_sequence"], 3)
+        self.assertEqual(len(list((self.feed / "batches").iterdir())), 3)
+        result = retention.resume(
+            self.state,
+            self.feed,
+            "files",
+            [(self.inbox, self.checkpoint)],
+            receipt_path=self.receipt,
+        )
+        self.assertEqual(result, {"cleaned": True, "first_sequence": 3})
+        self.assertEqual(len(list((self.feed / "batches").iterdir())), 2)
+
+    def test_prepared_receipt_cannot_remove_batches_before_manifest_commit(self):
+        with (
+            patch.object(retention.wire, "atomic_bytes", side_effect=OSError("interrupted")),
+            self.assertRaisesRegex(OSError, "interrupted"),
+        ):
+            self.compact()
+        self.assertTrue(self.receipt.exists())
+        with self.assertRaisesRegex(ValueError, "has not been committed"):
+            retention.resume(
+                self.state,
+                self.feed,
+                "files",
+                [(self.inbox, self.checkpoint)],
+                receipt_path=self.receipt,
+            )
+        self.assertEqual(len(list((self.feed / "batches").iterdir())), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

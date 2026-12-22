@@ -1,0 +1,337 @@
+#!@@PUBLISHER_ROOT@@/.venv/bin/python
+"""Capture a fenced local and website backup for an isolated restore drill."""
+
+import importlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ENGINE = Path("@@ENGINE_ROOT@@")
+PUBLISHER = Path("@@PUBLISHER_ROOT@@")
+HOST = Path("@@HOST_ROOT@@")
+sys.path[:0] = [str(ENGINE / "src"), str(PUBLISHER / "src"), str(PUBLISHER), str(HOST / "scripts")]
+local_backup = importlib.import_module("tools.backup_local_state")
+fence = importlib.import_module("tools.maintenance_fence")
+jobs = importlib.import_module("tools.run_container_job")
+website = importlib.import_module("tools.website_backup")
+checkpoint = importlib.import_module("wtf_adsb_publisher.checkpoint")
+ghost_restore = importlib.import_module("tools.restore_ghost_backup")
+
+CONFIG = PUBLISHER / ".private/container/jobs.json"
+MARKER = PUBLISHER / ".private/container/control/maintenance-backup.json"
+REMOTE_SSH = Path("@@REMOTE_SSH@@")
+GHOST_MARKER = PUBLISHER / ".private/container/control/ghost-restore-drill.json"
+OWNER_LOCK = PUBLISHER / ".private/container/control/maintenance-owner.lock"
+
+
+def command(arguments, **options):
+    return subprocess.run(arguments, check=True, timeout=options.pop("timeout", 120), **options)
+
+
+def website_ssh():
+    state = json.loads(subprocess.check_output(["tailscale", "status", "--json"], timeout=20))
+    peers = [
+        value
+        for value in state["Peer"].values()
+        if "@@PEER_HINT@@" in (value.get("HostName") or "").lower() and value.get("Online")
+    ]
+    if len(peers) != 1:
+        raise ValueError("Expected one online website host")
+    peer = peers[0]
+    hostname = peer["DNSName"].rstrip(".")
+    names = {
+        name
+        for line in (REMOTE_SSH / "known_hosts").read_text().splitlines()
+        if line and not line.startswith("#")
+        for name in line.split()[0].split(",")
+    }
+    alias = next((name for name in [hostname, *peer.get("TailscaleIPs", [])] if name in names), None)
+    if alias is None:
+        raise ValueError("Website host has no pinned SSH identity")
+    return [
+        "ssh",
+        "-F",
+        "/dev/null",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "UserKnownHostsFile=" + str(REMOTE_SSH / "known_hosts"),
+        "-o",
+        "HostKeyAlias=" + alias,
+        "-i",
+        str(REMOTE_SSH / "id_ed25519"),
+        "@@SSH_USER@@@" + hostname,
+    ]
+
+
+def remote_text(ssh, script, *, timeout=120):
+    return command(
+        [*ssh, script], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout
+    ).stdout.decode()
+
+
+def remote_file(ssh, script, destination, *, timeout=1800):
+    descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "wb") as output:
+        command([*ssh, script], stdout=output, stderr=subprocess.DEVNULL, timeout=timeout)
+        output.flush()
+        os.fsync(output.fileno())
+    jobs.sync_directory(Path(destination).parent)
+
+
+def archive_names(ssh):
+    lines = remote_text(
+        ssh,
+        "sudo -n find /var/backups/wtf-adsb -maxdepth 1 -type f -name 'ghost-*.tar' -printf '%f\\n'",
+    ).splitlines()
+    if any(not re.fullmatch(r"ghost-[0-9TZ]+\.tar", name) for name in lines):
+        raise ValueError("Unexpected website backup filename")
+    return set(lines)
+
+
+def website_images(ssh):
+    query = (
+        "cd /opt/wtf-adsb && for service in mysql ghost; do "
+        'id=$(sudo -n docker compose ps -q "$service"); '
+        "sudo -n docker inspect --format '{{.Image}}' \"$id\"; done"
+    )
+    images = remote_text(ssh, query).splitlines()
+    expected = [ghost_restore.MYSQL.split("@", 1)[1], ghost_restore.GHOST.split("@", 1)[1]]
+    if images != expected:
+        raise ValueError("Website images differ from the restore drill's pinned images")
+    return images
+
+
+def capture_website(root):
+    ssh = website_ssh()
+    images = website_images(ssh)
+    before = archive_names(ssh)
+    remote_text(ssh, "sudo -n systemctl start wtf-adsb-backup.service", timeout=2100)
+    new = archive_names(ssh) - before
+    if len(new) != 1:
+        raise ValueError("Could not identify the new Ghost backup")
+    remote = "/var/backups/wtf-adsb/" + new.pop()
+    checksum_command = "sudo -n sha256sum " + shlex.quote(remote)
+    expected = remote_text(ssh, checksum_command).split()[0]
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError("Invalid Ghost backup digest")
+    ghost = root / "ghost.tar"
+    remote_file(ssh, "sudo -n cat -- " + shlex.quote(remote), ghost)
+    if website.digest(ghost) != expected or remote_text(ssh, checksum_command).split()[0] != expected:
+        raise ValueError("Ghost backup changed during transfer")
+    website.verify_ghost(ghost)
+    site = root / "site.tar"
+    remote_file(
+        ssh,
+        "sudo -n flock -x -w 60 /opt/wtf-adsb/theme-preview/.autopilot.lock "
+        "tar -C /opt/wtf-adsb/theme-preview -cf - site",
+        site,
+    )
+    website.verify_site(site)
+    if website_images(ssh) != images:
+        raise ValueError("Website images changed during backup")
+    return {"ghost_sha256": expected, "site_sha256": website.digest(site), "images": images}
+
+
+def service_states():
+    result = {}
+    for service, name in (("engine", "adsb-engine"), ("discoveries", "adsb-discoveries")):
+        data = command(
+            ["docker", "inspect", "--format", "{{json .State}}", name], stdout=subprocess.PIPE
+        ).stdout
+        state = json.loads(data)
+        if (
+            not state["Running"]
+            or state.get("Restarting")
+            or state.get("Health", {}).get("Status") != "healthy"
+        ):
+            raise ValueError("Engine and discoveries must both be healthy before backup")
+        result[service] = True
+    return result
+
+
+def drain(runner):
+    deadline = time.monotonic() + 1800
+    while True:
+        try:
+            runner.drain()
+            return
+        except jobs.Busy:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(15)
+
+
+def capture_images(root, runner, website_images):
+    engine_image = (
+        command(["docker", "inspect", "--format", "{{.Image}}", "adsb-engine"], stdout=subprocess.PIPE)
+        .stdout.decode()
+        .strip()
+    )
+    publisher_image, _ = runner.signature()
+    images = sorted({engine_image, publisher_image, *website_images})
+    if any(not re.fullmatch(r"sha256:[0-9a-f]{64}", image) for image in images):
+        raise ValueError("Runtime images must have immutable image IDs")
+    archive = root / "images.tar"
+    command(["docker", "image", "save", "--output", str(archive), *images], timeout=3600)
+    archive.chmod(0o600)
+    with archive.open("rb") as stream:
+        os.fsync(stream.fileno())
+    jobs.sync_directory(root)
+    return {"images": images, "sha256": website.digest(archive)}
+
+
+def copy_configuration(root, config):
+    destination = root / "runtime-files"
+    destination.mkdir(mode=0o700)
+    files = {
+        "adsb-compose.yaml": HOST / "docker-compose.yml",
+        "adsb.env": HOST / ".env",
+        "engine-compose.yaml": ENGINE / ".private/runtime/compose.receiver.yaml",
+        "publisher-compose.yaml": Path(config["compose_file"]),
+        "publisher.env": Path(config["env_file"]),
+        "publisher-jobs.json": CONFIG,
+        "flightaware_api_key": Path("@@FLIGHTAWARE_KEY@@"),
+        "grafana_admin_password": HOST / "monitoring/private/grafana_admin_password",
+        "management-ssh-key": REMOTE_SSH / "id_ed25519",
+        "management-known-hosts": REMOTE_SSH / "known_hosts",
+        "observer.py": HOST / "monitoring/observe.py",
+        "prometheus.yml": HOST / "monitoring/prometheus.yml",
+        "observer.service": Path("@@SYSTEMD_ROOT@@/adsb-observer.service"),
+        "observer.timer": Path("@@SYSTEMD_ROOT@@/adsb-observer.timer"),
+    }
+    user_units = Path("@@USER_UNITS@@")
+    for name in (
+        "wtf-adsb-autopilot.service",
+        "wtf-adsb-autopilot.timer",
+        "wtf-adsb-writer.service",
+        "wtf-adsb-writer.timer",
+        "wtf-adsb-weekly.service",
+        "wtf-adsb-weekly.timer",
+        "wtf-adsb-publisher-reconcile.service",
+    ):
+        files[name] = user_units / name
+    for name, source in files.items():
+        if source.is_symlink() or not source.is_file():
+            raise ValueError("A required runtime configuration file is missing or invalid")
+        target = destination / name
+        expected = website.digest(source)
+        shutil.copyfile(source, target)
+        target.chmod(0o600)
+        if website.digest(target) != expected or website.digest(source) != expected:
+            raise ValueError("Runtime configuration changed during backup")
+    return destination
+
+
+def capture_local(root, runner):
+    state = ENGINE / ".private/runtime/state"
+    feed = ENGINE / ".private/runtime/feed"
+    publisher = Path(runner.config["publisher_state_directory"])
+    inbox = publisher / "inbox.sqlite3"
+    saved = root / "inbox-checkpoint"
+    checkpoint.create(inbox, feed, saved)
+    runtime = PUBLISHER / ".private/runtime"
+    engine_runtime = ENGINE / ".private/runtime"
+    extras = {
+        "publisher_artifacts": runtime / "artifacts",
+        "publisher_config": runtime / "config",
+        "publisher_references": runtime / "references",
+        "publisher_secrets": runtime / "secrets",
+        "publisher_ssh": runtime / "ssh",
+        "publisher_jobs": Path(runner.config["job_directory"]),
+        "engine_archive": engine_runtime / "archive",
+        "engine_config": engine_runtime / "config",
+        "engine_references": engine_runtime / "references",
+        "engine_secrets": engine_runtime / "secrets",
+        "grafana_configuration": HOST / "monitoring/grafana",
+        "monitoring_private": HOST / "monitoring/private",
+        "runtime_files": copy_configuration(root, runner.config),
+    }
+    return local_backup.capture(
+        state, feed, publisher, inbox, saved, extras, root / "local", output="publisher"
+    )
+
+
+def verify_recovery():
+    command(["systemctl", "is-enabled", "--quiet", "wtf-adsb-maintenance-recover.service"])
+    if (
+        Path("/etc/systemd/system/wtf-adsb-maintenance-recover.service").read_bytes()
+        != Path("@@SYSTEMD_ROOT@@/wtf-adsb-maintenance-recover.service").read_bytes()
+    ):
+        raise ValueError("Installed maintenance recovery unit differs from its source")
+
+
+def prune_automatic_backups():
+    retention = importlib.import_module("wtf_adsb_feed_retention")
+    retention._prune_full_backups()
+
+
+def run_backup():
+    mode = os.environ.get("WTF_ADSB_BACKUP_MODE", "manual")
+    if mode not in {"manual", "automatic"}:
+        raise ValueError("Invalid coordinated backup mode")
+    verify_recovery()
+    runner = jobs.Runner(jobs.load_config(CONFIG))
+    running = service_states()
+    fence.begin(runner, MARKER, running)
+    drain(runner)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    parent = HOST / ("backups" if mode == "automatic" else "manual-backups")
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if parent.is_symlink() or not parent.is_dir():
+        raise ValueError("Invalid coordinated backup root")
+    root = parent / ("wtf-adsb-coordinated-" + stamp)
+    root.mkdir(mode=0o700)
+    website_state = capture_website(root)
+    images = capture_images(root, runner, website_state["images"])
+    command(
+        ["docker", "compose", "stop", "--timeout", "600", "engine", "discoveries"], cwd=HOST, timeout=1300
+    )
+    state = capture_local(root, runner)
+    recover = importlib.import_module("wtf_adsb_maintenance_recover")
+    fence.recover(runner, MARKER, recover.restart_services)
+    restored = local_backup.restore(root / "local", root / "local-restore-drill")
+    if state != restored:
+        raise ValueError("Local restore drill differs from the captured state")
+    website.restore_site(root / "site.tar", root / "site-restore-drill")
+    image_restore = website.restore_images(root / "images.tar", images["images"], images["sha256"])
+    ghost = ghost_restore.restore(
+        root / "ghost.tar", GHOST_MARKER, root, allowed_root=(HOST / "manual-backups", HOST / "backups")
+    )
+    jobs.private_json(
+        root / "bundle.json",
+        {
+            "version": 1,
+            "local": state,
+            "website": website_state,
+            "images": images,
+            "image_restore": image_restore,
+            "ghost_restore": ghost,
+        },
+    )
+    if mode == "automatic":
+        prune_automatic_backups()
+    print("Coordinated backup captured; local, Ghost, and static-site restore drills passed")
+
+
+def main():
+    if not os.environ.get("INVOCATION_ID"):
+        raise ValueError("Run coordinated backups through the recovery-enabled systemd unit")
+    os.umask(0o077)
+    with jobs.locked(OWNER_LOCK):
+        run_backup()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,269 @@
+"""Automatic retention protects checkpoints, image pins, and unknown consumers."""
+
+import importlib.util
+import json
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+SCRIPT = Path("@@HOST_ROOT@@/scripts/wtf_adsb_feed_retention.py")
+spec = importlib.util.spec_from_file_location("feed_retention", SCRIPT)
+retention = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(retention)
+
+
+class AutomaticRetentionTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.feed = self.root / "feed"
+        self.feed.mkdir()
+        (self.feed / "manifest.json").write_text("{}")
+        self.backups = self.root / "backups"
+        self.runner = SimpleNamespace(config={"publisher_state_directory": str(self.root / "publisher")})
+
+    def test_below_threshold_does_not_fence_or_start_a_backup(self):
+        with (
+            patch.object(retention, "FEED", self.feed),
+            patch.object(retention, "BACKUPS", self.backups),
+            patch.object(retention.jobs, "load_config", return_value={}),
+            patch.object(retention.jobs, "Runner", return_value=self.runner),
+            patch.object(retention, "_verified_images"),
+            patch.object(retention.coordinated, "command") as command,
+            patch.object(retention.fence, "begin") as begin,
+        ):
+            retention.run_retention()
+        command.assert_not_called()
+        begin.assert_not_called()
+
+    def test_retirement_never_passes_the_full_backup_cursor(self):
+        events = []
+        manifest = {"batches": [{"sequence_end": value} for value in range(1, 11)]}
+
+        def compact(*_args, **kwargs):
+            events.append(("compact", kwargs["keep"]))
+            kwargs["receipt_path"].write_text("receipt")
+            return {"removed": 6, "first_sequence": 7}
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(retention, "FEED", self.feed))
+            stack.enter_context(patch.object(retention, "BACKUPS", self.backups))
+            stack.enter_context(patch.object(retention, "HOST", self.root))
+            stack.enter_context(patch.object(retention, "THRESHOLD", 0))
+            stack.enter_context(patch.object(retention, "KEEP_BATCHES", 2))
+            stack.enter_context(patch.object(retention.coordinated, "OWNER_LOCK", self.root / "owner.lock"))
+            stack.enter_context(patch.object(retention.coordinated, "MARKER", self.root / "marker"))
+            stack.enter_context(patch.object(retention.jobs, "load_config", return_value={}))
+            stack.enter_context(patch.object(retention.jobs, "Runner", return_value=self.runner))
+            stack.enter_context(patch.object(retention, "_verified_images"))
+            stack.enter_context(patch.object(retention, "_consumer_mounts"))
+            stack.enter_context(patch.object(retention, "_resume_pending"))
+            stack.enter_context(patch.object(retention, "_prune_completed"))
+            stack.enter_context(patch.object(retention, "_manifest", return_value=manifest))
+            stack.enter_context(patch.object(retention, "_latest_bundle", return_value={"cursor": 6}))
+            stack.enter_context(patch.object(retention.coordinated, "service_states", return_value={}))
+            stack.enter_context(patch.object(retention.coordinated, "drain"))
+            stack.enter_context(
+                patch.object(
+                    retention.coordinated, "command", side_effect=lambda *a, **k: events.append("command")
+                )
+            )
+            stack.enter_context(
+                patch.object(retention.fence, "begin", side_effect=lambda *a: events.append("fence"))
+            )
+            stack.enter_context(
+                patch.object(retention.fence, "recover", side_effect=lambda *a: events.append("recover"))
+            )
+            stack.enter_context(patch.object(retention.checkpoint, "create", return_value={"cursor": 8}))
+            stack.enter_context(patch.object(retention.compact, "compact", side_effect=compact))
+            retention.run_retention()
+        self.assertEqual(events, ["command", "fence", "command", ("compact", 4), "recover"])
+        self.assertEqual(len(list(self.backups.glob("*/complete.json"))), 1)
+
+    def test_unaccounted_feed_container_blocks_retention(self):
+        config = {
+            "services": {
+                role: {"volumes": [{"target": "/feed", "source": str(self.feed), "read_only": True}]}
+                for role in retention.jobs.ROLES
+            }
+        }
+        runner = SimpleNamespace(docker=SimpleNamespace(configuration=lambda: config))
+        lines = [
+            json.dumps("/adsb-engine") + " " + json.dumps([{"Source": str(self.feed)}]),
+            json.dumps("/unknown-reader") + " " + json.dumps([{"Source": str(self.root)}]),
+        ]
+        results = [
+            SimpleNamespace(stdout=b"engine-id unknown-id"),
+            SimpleNamespace(stdout="\n".join(lines).encode()),
+        ]
+        with (
+            patch.object(retention, "FEED", self.feed),
+            patch.object(retention.coordinated, "command", side_effect=results),
+        ):
+            with self.assertRaisesRegex(ValueError, "unaccounted"):
+                retention._consumer_mounts(runner)
+
+    def test_retention_requires_both_reviewed_image_ids(self):
+        engine, publisher = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+        pin = self.root / "images.json"
+        pin.write_text(json.dumps({"version": 1, "engine": engine, "publisher": publisher}))
+        runner = SimpleNamespace(signature=lambda: (publisher, "configuration-digest"))
+        with (
+            patch.object(retention, "PIN", pin),
+            patch.object(
+                retention.coordinated,
+                "command",
+                return_value=SimpleNamespace(stdout=(engine + "\n").encode()),
+            ),
+        ):
+            retention._verified_images(runner)
+            pin.write_text(json.dumps({"version": 1, "engine": engine, "publisher": "sha256:" + "c" * 64}))
+            with self.assertRaisesRegex(ValueError, "do not match"):
+                retention._verified_images(runner)
+
+    def test_interrupted_retention_resumes_only_after_manifest_commit(self):
+        self.backups.mkdir()
+        operation = self.backups / "feed-retention-20261201T000000Z"
+        operation.mkdir()
+        removed = [{"sequence_start": 1, "sequence_end": 2, "path": "batch"}]
+        receipt = {
+            "schema": retention.compact.SCHEMA,
+            "version": 1,
+            "feed": str(self.feed.resolve()),
+            "stream_id": "stream",
+            "generation": "generation",
+            "first_before": 1,
+            "first_after": 3,
+            "removed": removed,
+        }
+        (operation / "retention.json").write_text(json.dumps(receipt))
+        before = {"stream_id": "stream", "generation": "generation", "first_sequence": 1, "batches": removed}
+        with (
+            patch.object(retention, "FEED", self.feed),
+            patch.object(retention, "BACKUPS", self.backups),
+            patch.object(retention, "_manifest", return_value=before),
+            patch.object(retention.wire, "validate_manifest"),
+            patch.object(retention.compact, "_verify_batch") as verify,
+            patch.object(retention.compact, "resume") as resume,
+        ):
+            retention._resume_pending(self.root / "inbox.sqlite3")
+        verify.assert_called_once()
+        resume.assert_not_called()
+        self.assertTrue((operation / "aborted.json").is_file())
+
+        (operation / "aborted.json").unlink()
+        after = {**before, "first_sequence": 3, "batches": []}
+        with (
+            patch.object(retention, "FEED", self.feed),
+            patch.object(retention, "BACKUPS", self.backups),
+            patch.object(retention, "_manifest", return_value=after),
+            patch.object(retention.wire, "validate_manifest"),
+            patch.object(retention.compact, "resume", return_value={"cleaned": True}) as resume,
+        ):
+            retention._resume_pending(self.root / "inbox.sqlite3")
+        resume.assert_called_once()
+        self.assertTrue((operation / "complete.json").is_file())
+
+    def test_latest_bundle_requires_matching_stream_and_rehearsed_images(self):
+        parent = self.backups
+        directory = parent / "wtf-adsb-coordinated-20261201T000000Z"
+        directory.mkdir(parents=True)
+        for name in ("ghost.tar", "site.tar", "images.tar"):
+            (directory / name).write_bytes(b"test")
+        local = {"stream_id": "stream", "generation": "generation", "cursor": 9}
+        ghost = retention.coordinated.ghost_restore
+        website_images = [ghost.MYSQL.split("@", 1)[1], ghost.GHOST.split("@", 1)[1]]
+        images = [*website_images, "sha256:" + "a" * 64, "sha256:" + "b" * 64]
+        receipt = {
+            "version": 1,
+            "local": local,
+            "website": {"ghost_sha256": "test", "site_sha256": "test", "images": website_images},
+            "images": {"sha256": "test", "images": images},
+            "image_restore": {"images": 4},
+            "ghost_restore": {"tables": 100},
+        }
+        (directory / "bundle.json").write_text(json.dumps(receipt))
+        with (
+            patch.object(retention, "HOST", self.root),
+            patch.object(retention, "BACKUPS", self.backups),
+            patch.object(retention.backup, "inspect", return_value=local),
+            patch.object(retention.website, "digest", return_value="test"),
+        ):
+            self.assertEqual(retention._latest_bundle(local), local)
+            receipt["image_restore"] = {"images": 3}
+            (directory / "bundle.json").write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(ValueError, "image restore"):
+                retention._latest_bundle(local)
+
+    def test_pruning_leaves_unexpected_or_incomplete_directories_untouched(self):
+        self.backups.mkdir()
+        for index in range(1, 6):
+            directory = self.backups / f"feed-retention-202612{index:02d}T000000Z"
+            directory.mkdir()
+            saved = directory / "checkpoint"
+            saved.mkdir()
+            database = saved / "inbox.sqlite3"
+            database.write_text("database")
+            (saved / "checkpoint.json").write_text(
+                json.dumps(
+                    {
+                        "schema": retention.checkpoint.SCHEMA,
+                        "version": retention.checkpoint.VERSION,
+                        "bytes": database.stat().st_size,
+                        "sha256": retention.website.digest(database),
+                    }
+                )
+            )
+            receipt = directory / "retention.json"
+            receipt.write_text("receipt")
+            (directory / "complete.json").write_text(
+                json.dumps({"version": 1, "receipt_sha256": retention.website.digest(receipt)})
+            )
+        (self.backups / "feed-retention-20261201T000000Z" / "unexpected").write_text("keep")
+        with patch.object(retention, "BACKUPS", self.backups):
+            retention._prune_completed()
+        remaining = {path.name for path in self.backups.iterdir()}
+        self.assertIn("feed-retention-20261201T000000Z", remaining)
+        self.assertNotIn("feed-retention-20261202T000000Z", remaining)
+        self.assertEqual(len(remaining), 4)
+
+    def test_corrupt_full_backups_do_not_count_as_retained_copies(self):
+        self.backups.mkdir()
+        for index in range(1, 6):
+            directory = self.backups / f"wtf-adsb-coordinated-202612{index:02d}T000000Z"
+            directory.mkdir()
+            for name in ("bundle.json", "ghost.tar", "site.tar", "images.tar"):
+                (directory / name).write_text("fixture")
+            for name in (
+                "runtime-files",
+                "inbox-checkpoint",
+                "local",
+                "local-restore-drill",
+                "site-restore-drill",
+            ):
+                (directory / name).mkdir()
+
+        def verify(directory, _manifest):
+            if "20261205" in directory.name:
+                raise ValueError("corrupt")
+            return {"cursor": 1}
+
+        with (
+            patch.object(retention, "BACKUPS", self.backups),
+            patch.object(retention, "_manifest", return_value={}),
+            patch.object(retention, "_verify_bundle", side_effect=verify),
+        ):
+            retention._prune_full_backups()
+        remaining = {path.name for path in self.backups.iterdir()}
+        self.assertNotIn("wtf-adsb-coordinated-20261201T000000Z", remaining)
+        self.assertIn("wtf-adsb-coordinated-20261202T000000Z", remaining)
+        self.assertIn("wtf-adsb-coordinated-20261205T000000Z", remaining)
+        self.assertEqual(len(remaining), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

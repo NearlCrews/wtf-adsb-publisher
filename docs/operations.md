@@ -98,6 +98,135 @@ restore the correct budget path and history instead of creating a replacement
 at zero. Explicit `init` is for a new deployment; use [migration](migration.md)
 for existing spending and publication history.
 
+## Inbox checkpoints
+
+An inbox checkpoint is a private, consistent SQLite backup of an already
+imported stream. Create it only after a successful complete import, with enough
+space for another inbox copy. Its directory must not already exist:
+
+```sh
+wtf-adsb-publisher checkpoint-inbox --database /private/state/inbox.sqlite3 --feed /private/feed --output /private/checkpoints/inbox-001
+```
+
+The command serializes with inbox imports, includes committed SQLite WAL data,
+and checks the stream, generation, cursor, retained batch hashes, and database
+integrity. It writes the receipt after the database is durable. Keep the entire
+directory private: it contains aircraft evidence. The checksum detects
+accidental changes, not a malicious change to both the database and receipt.
+Only use checkpoints from trusted private storage. A SQLite backup can retain
+bytes from earlier revisions or deletions, so it is not a privacy purge or a
+sanitized archive. Include checkpoints in any coordinated erasure procedure.
+
+With the writer stopped, restore into a **new** database path, then import the
+retained feed as normal:
+
+```sh
+wtf-adsb-publisher restore-inbox --checkpoint /private/checkpoints/inbox-001 --feed /private/feed --database /private/recovery/inbox.sqlite3
+wtf-adsb-publisher ingest --feed /private/feed --database /private/recovery/inbox.sqlite3
+```
+
+The feed must have the same stream and generation, and its retained range must
+reach the checkpoint cursor without a gap. A synthetic checkpoint requires
+`--allow-synthetic` on both commands, for offline tests only. Recovery refuses
+an existing destination; investigate any partial destination after a failed
+restore before choosing another. Restoring an inbox does not restore the ledger,
+budget, job receipts, Ghost, or the static site. Those need a coordinated
+backup and reconciliation. Never replace a running production inbox.
+
+## Offline local state bundle
+
+`tools/backup_local_state.py` captures a stopped engine, its delivered feed,
+the publisher state directory, an inbox checkpoint, and any explicitly named
+additional directories. It checks the engine and inbox locks, producer and
+consumer identities and cursors, every retained batch, the ledger, and the
+checkpoint. It writes a private inventory after the copied files are durable.
+The `inspect` command rechecks the inventory and cross-project state; `restore`
+copies the bundle into a new directory and repeats those checks. SQLite WAL
+inspection uses a temporary copy so that verifying a backup does not alter it.
+An engine change that has not yet been delivered remains in its outbox and can
+be delivered after restoration; the recorded feed and delivery cursor must agree.
+
+Both projects' Python packages must be available. Fence and drain all
+publisher workers, stop the engine, and create a checkpoint before capture.
+Supply all other local state, job receipts, and configuration directories with
+`--extra NAME DIRECTORY`. For example:
+
+```sh
+python tools/backup_local_state.py capture --engine /private/engine-state --feed /private/feed --publisher /private/publisher-state --inbox /private/publisher-state/inbox.sqlite3 --checkpoint /private/checkpoints/inbox-001 --output-name files --extra artifacts /private/artifacts --destination /private/backups/local-001
+python tools/backup_local_state.py inspect /private/backups/local-001
+python tools/backup_local_state.py restore /private/backups/local-001 /private/restore-drill/local-001
+```
+
+The operator must also coordinate and restore Ghost, the published static site,
+credentials, and any state not supplied as an extra directory. This bundle does
+not establish that external writers are stopped, make a complete website
+backup, authenticate its receipt, or erase private data. Retain it in trusted,
+restricted storage and never restore over live state.
+
+## Privacy exposure inventory
+
+`tools/privacy_inventory.py` can help locate literal terms in explicitly named
+private directories or files, including SQLite files and their retained bytes,
+and nested gzip, tar, and ZIP archives. Put a JSON array of terms in a file owned
+by the operator with mode 0600, then choose a new report path. Keep the case
+directory outside the scanned roots so the inventory does not count its own
+input as another retained copy:
+
+```sh
+python tools/privacy_inventory.py --terms /private/case/terms.json --root /private/engine-state --root /private/publisher-state --root /private/backups --output /private/case/inventory.json
+```
+
+The command prints counts only. The mode-0600 report contains private paths and
+term numbers, but not the terms or matching content. It flags unreadable files,
+links, unsupported archive formats, and archive limits for investigation.
+Scanning is limited to supplied roots and literal UTF-8 or UTF-16 byte forms;
+it can miss encoded, transformed, encrypted, remote, cached, or unlisted copies.
+An inventory does not delete anything and cannot prove erasure. A privacy
+request still needs coordinated removal and verification across the producer,
+publisher, Ghost, static releases, backups, and external copies.
+
+## Offline local feed retention
+
+`tools/compact_local_feed.py` is an operator-run coordinator for an engine and
+publisher on the same Linux host. It requires both projects' Python packages in
+the command environment. Upgrade and verify the engine and every consumer
+first: an older consumer can refuse a retained suffix even after it imported it.
+Back up the complete deployment and rehearse its restore separately. Inventory
+every consumer; the coordinator can protect only the inboxes it is given.
+
+Fence and drain all publisher jobs, stop the engine, and create an inbox
+checkpoint for every consumer. Supply each inbox and its corresponding trusted
+checkpoint as a separate `--consumer` pair. Use the configured engine output
+name and a new receipt path in a private directory:
+
+```sh
+python tools/compact_local_feed.py --state-directory /private/engine-state --feed /private/feed --output-name files --consumer /private/publisher-state/inbox.sqlite3 /private/checkpoints/inbox-001 --keep 5000 --receipt /private/retention/operation-001.json
+```
+
+The coordinator locks the stopped engine state and each listed inbox, verifies
+identities, delivery cursors, checkpoints, batch hashes, and the oldest consumer
+boundary, then durably records the plan before replacing the manifest and
+removing the covered batch files. It retains at least `--keep` batches. It does
+not prune the engine journal, outbox, publisher state, or independent backups.
+The engine can retain undelivered later changes in its outbox; its output cursor
+must match the current feed head, so those changes can be delivered after restart.
+If interrupted after the manifest changes, leave the receipt and checkpoints in
+place and rerun the command with the same arguments plus `--resume`. If it
+stopped before the manifest changed, `--resume` refuses to delete anything;
+use a new receipt for a fresh attempt. Restore service only after inspecting the
+result, then verify consumer catch-up. The tool does not schedule itself or
+fence, stop, or restart services.
+
+## Historical type-frequency decisions
+
+Some frozen stories predate saved type-frequency decisions. When a frozen
+story lacks that decision, a same-type identity story within 30 days is held
+by both selection and publication. The hold means the earlier
+frequency is unknown; it does not assert that the type was routine. A saved
+true or false decision remains authoritative. Review the original coverage
+evidence before recording a missing decision, and preserve the ledger and its
+publication history when doing so.
+
 ## Inventory and dry runs
 
 Export a complete Ghost inventory through its private Admin API. This reads

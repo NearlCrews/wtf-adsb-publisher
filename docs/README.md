@@ -5,6 +5,7 @@
 - [Development setup](../DEVELOPMENT.md#development-setup) and [contributing](../CONTRIBUTING.md)
 - [Configuration, publication, and recovery](operations.md)
 - [Docker image and storage](docker.md) and [scheduled container jobs](container-jobs.md)
+- [Host backup and retention templates](host-maintenance.md)
 - [Migration and rollback](migration.md)
 - [Production cutover gates and handoff](cutover.md)
 - [Plugin interfaces](plugins.md)
@@ -14,7 +15,8 @@
 - [Dependency audit](dependency-audit-2026-10-08.md)
 - [Security](../SECURITY.md), [support](../SUPPORT.md), and [third-party notices](../THIRD_PARTY_NOTICES.md)
 
-The publisher reads the engine's versioned evidence feed and never opens the
-engine's database. The source checkout holds the site tooling that publication
+Normal publication reads the engine's versioned evidence feed and never opens
+the engine's database. Explicit offline host maintenance tools inspect stopped
+engine state. The source checkout holds the site tooling that publication
 needs, and the Docker image bundles all of it; the installed Python wheel alone
 does not.

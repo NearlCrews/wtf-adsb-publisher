@@ -605,6 +605,29 @@
    {
     "type": "list",
     "value": [
+     "routine_type_unknown",
+     {
+      "type": "list",
+      "value": [
+       "database_watch",
+       "first_country_here",
+       "first_type_here",
+       "foreign_military",
+       "military",
+       "notable_variant",
+       "rare_here",
+       "unregistered_address",
+       "unusual_emitter",
+       "vintage",
+       "watch_type",
+       "watchlist_match"
+      ]
+     }
+    ]
+   },
+   {
+    "type": "list",
+    "value": [
      "type_repeat",
      {
       "type": "list",

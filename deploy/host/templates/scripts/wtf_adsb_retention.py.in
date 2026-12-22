@@ -1,0 +1,13 @@
+#!@@PUBLISHER_ROOT@@/.venv/bin/python
+"""Run the shared retention coordinator with this host's two checkouts."""
+
+import runpy
+import sys
+from pathlib import Path
+
+ENGINE = Path("@@ENGINE_ROOT@@")
+PUBLISHER = Path("@@PUBLISHER_ROOT@@")
+sys.path[:0] = [str(ENGINE / "src"), str(PUBLISHER / "src")]
+
+if __name__ == "__main__":
+    runpy.run_path(str(PUBLISHER / "tools/compact_local_feed.py"), run_name="__main__")

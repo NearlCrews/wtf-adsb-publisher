@@ -10,7 +10,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from wtf_adsb_publisher import ingest, wire
+from wtf_adsb_publisher import checkpoint, ingest, wire
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = 1791150000
@@ -74,6 +74,153 @@ class InboxTests(FeedFixture, unittest.TestCase):
         change["observation"]["group"]["events"][0]["hits"] += 1
         change["evidence_digest"] = wire.digest(change["observation"])
         return batch
+
+    def test_sqlite_backup_recovery_catches_up_and_preserves_retractions(self):
+        self.append(self.batch)
+        original = self.run_import()
+        backup = self.root / "backup.sqlite3"
+        with closing(sqlite3.connect(self.database)) as source, closing(sqlite3.connect(backup)) as target:
+            source.backup(target)
+
+        self.append(self.revision())
+        expected = self.run_import()
+        restored = self.root / "restored.sqlite3"
+        with closing(sqlite3.connect(backup)) as source, closing(sqlite3.connect(restored)) as target:
+            source.backup(target)
+        caught_up = ingest.ingest_directory(self.feed, restored, allow_synthetic=True)
+        self.assertEqual(caught_up, expected)
+        self.assertEqual(caught_up["observations"][0]["event_id"], original["observations"][0]["event_id"])
+        self.assertEqual(ingest.ingest_directory(self.feed, restored, allow_synthetic=True), expected)
+
+        batch = self.revision()
+        batch.update(sequence_start=3, sequence_end=3)
+        change = batch["changes"][0]
+        change.pop("observation")
+        change.pop("evidence_digest")
+        change.update(sequence=3, revision=3, operation="retract", reason_code="invalid_evidence")
+        self.append(batch)
+        live = self.run_import()
+        recovered = ingest.ingest_directory(self.feed, restored, allow_synthetic=True)
+        self.assertEqual(recovered, live)
+        self.assertEqual(recovered["observations"], [])
+        self.assertEqual(recovered["retractions"][0]["event_id"], original["observations"][0]["event_id"])
+
+    def test_checkpoint_restore_catches_up_from_retained_suffix(self):
+        self.append(self.batch)
+        self.run_import()
+        # A still-open WAL contains the committed inbox as checkpointing starts.
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            self.append(self.revision())
+            expected = self.run_import()
+            saved = checkpoint.create(self.database, self.feed, self.root / "checkpoint")
+        self.assertEqual(saved["cursor"], 2)
+        self.assertEqual((self.root / "checkpoint" / "inbox.sqlite3").stat().st_mode & 0o777, 0o600)
+
+        third = self.revision()
+        third.update(sequence_start=3, sequence_end=3)
+        third["changes"][0].update(sequence=3, revision=3)
+        third["changes"][0]["observation"]["group"]["events"][0]["hits"] += 1
+        third["changes"][0]["evidence_digest"] = wire.digest(third["changes"][0]["observation"])
+        self.append(third)
+        self.manifest["first_sequence"] = 3
+        self.manifest["batches"] = self.manifest["batches"][2:]
+        wire.atomic_bytes(self.feed / "manifest.json", wire.canonical(self.manifest))
+        live = self.run_import()
+        restored = self.root / "restored" / "inbox.sqlite3"
+        with self.assertRaisesRegex(ValueError, "Synthetic checkpoint"):
+            checkpoint.restore(self.root / "checkpoint", self.feed, restored)
+        self.assertFalse(restored.exists())
+        checkpoint.restore(self.root / "checkpoint", self.feed, restored, allow_synthetic=True)
+        self.assertEqual(ingest.read_state(restored), expected)
+        self.assertEqual(ingest.ingest_directory(self.feed, restored, allow_synthetic=True), live)
+        with self.assertRaises(FileExistsError):
+            checkpoint.restore(self.root / "checkpoint", self.feed, restored, allow_synthetic=True)
+
+    def test_checkpoint_refuses_corruption_wrong_feed_and_incomplete_inbox(self):
+        self.append(self.batch)
+        self.run_import()
+        directory = self.root / "checkpoint"
+        checkpoint.create(self.database, self.feed, directory)
+        self.manifest["generation"] = "00000000-0000-4000-8000-000000000099"
+        wire.atomic_bytes(self.feed / "manifest.json", wire.canonical(self.manifest))
+        with self.assertRaisesRegex(ValueError, "another stream or generation"):
+            checkpoint.inspect(directory, self.feed)
+        self.manifest["generation"] = self.batch["generation"]
+        original_digest = self.manifest["batches"][0]["sha256"]
+        self.manifest["batches"][0]["sha256"] = "a" * 64
+        wire.atomic_bytes(self.feed / "manifest.json", wire.canonical(self.manifest))
+        with self.assertRaisesRegex(ValueError, "inventory differs"):
+            checkpoint.inspect(directory, self.feed)
+        self.manifest["batches"][0]["sha256"] = original_digest
+        wire.atomic_bytes(self.feed / "manifest.json", wire.canonical(self.manifest))
+        sidecar = directory / "inbox.sqlite3-wal"
+        sidecar.write_bytes(b"unexpected")
+        with self.assertRaisesRegex(ValueError, "SQLite sidecars"):
+            checkpoint.inspect(directory, self.feed)
+        sidecar.unlink()
+        with (directory / "inbox.sqlite3").open("r+b") as stream:
+            stream.seek(100)
+            value = stream.read(1)
+            stream.seek(100)
+            stream.write(bytes([value[0] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            checkpoint.inspect(directory, self.feed)
+
+        self.append(self.revision())
+        (self.feed / "batches/2-2.json").write_bytes(b"{}")
+        with self.assertRaises(ValueError):
+            self.run_import()
+        with self.assertRaisesRegex(ValueError, "complete imported prefix"):
+            checkpoint.create(self.database, self.feed, self.root / "invalid-checkpoint")
+        self.assertFalse((self.root / "invalid-checkpoint").exists())
+
+    def test_checkpoint_and_restore_refuse_concurrent_inbox_import(self):
+        self.append(self.batch)
+        self.run_import()
+        directory = self.root / "checkpoint"
+        with ingest.inbox_lock(self.database):
+            with self.assertRaisesRegex(ValueError, "Another importer"):
+                checkpoint.create(self.database, self.feed, directory)
+        checkpoint.create(self.database, self.feed, directory)
+        restored = self.root / "restored.sqlite3"
+        with ingest.inbox_lock(restored):
+            with self.assertRaisesRegex(ValueError, "Another importer"):
+                checkpoint.restore(directory, self.feed, restored, allow_synthetic=True)
+        self.assertFalse(restored.exists())
+
+    def test_checkpoint_preserves_retractions_and_quarantine(self):
+        extension = {"namespace": "example.label", "schema_version": "1.0.0", "payload": {"label": "fixture"}}
+        change = self.batch["changes"][0]
+        change["observation"]["extensions"] = [extension]
+        change["evidence_digest"] = wire.digest(change["observation"])
+        self.batch["extension_schemas"] = [
+            {"namespace": "example.label", "schema_version": "1.0.0", "sha256": "a" * 64}
+        ]
+        self.append(self.batch)
+        original = self.run_import()
+        self.assertEqual(original["quarantined"], 1)
+        directory = self.root / "quarantine-checkpoint"
+        checkpoint.create(self.database, self.feed, directory)
+        restored = self.root / "quarantine-restored.sqlite3"
+        checkpoint.restore(directory, self.feed, restored, allow_synthetic=True)
+        self.assertEqual(ingest.read_state(restored), original)
+
+        batch = self.revision()
+        batch["extension_schemas"] = []
+        change = batch["changes"][0]
+        change.pop("observation")
+        change.pop("evidence_digest")
+        change.update(operation="retract", reason_code="invalid_evidence")
+        self.append(batch)
+        retracted = self.run_import()
+        self.assertEqual(retracted["quarantined"], 0)
+        self.assertEqual(len(retracted["retractions"]), 1)
+        directory = self.root / "retraction-checkpoint"
+        checkpoint.create(self.database, self.feed, directory)
+        restored = self.root / "retraction-restored.sqlite3"
+        checkpoint.restore(directory, self.feed, restored, allow_synthetic=True)
+        self.assertEqual(ingest.read_state(restored), retracted)
 
     def test_duplicate_delivery_is_a_noop_and_revision_updates_same_observation(self):
         self.append(self.batch)
@@ -176,6 +323,47 @@ class InboxTests(FeedFixture, unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.run_import()
                 self.assertEqual(ingest.read_state(self.database)["cursor"], 1)
+
+    def test_existing_consumer_catches_up_from_contiguous_retained_suffix(self):
+        self.append(self.batch)
+        original = self.run_import()
+        self.append(self.revision())
+        self.manifest["first_sequence"] = 2
+        self.manifest["batches"] = self.manifest["batches"][1:]
+        wire.atomic_bytes(self.feed / "manifest.json", wire.canonical(self.manifest))
+        caught_up = self.run_import()
+        self.assertEqual(caught_up["cursor"], 2)
+        self.assertEqual(caught_up["observations"][0]["event_id"], original["observations"][0]["event_id"])
+        self.assertEqual(caught_up["observations"][0]["revision"], 2)
+        self.assertEqual(self.run_import(), caught_up)
+
+        # A new inbox cannot silently treat a suffix as a complete history.
+        with self.assertRaisesRegex(ValueError, "sequence gap"):
+            ingest.ingest_directory(self.feed, self.root / "fresh.sqlite3", allow_synthetic=True)
+
+        # An already imported batch in the suffix remains integrity checked.
+        self.manifest["batches"][0]["sha256"] = "a" * 64
+        wire.atomic_bytes(self.feed / "manifest.json", wire.canonical(self.manifest))
+        with self.assertRaisesRegex(ValueError, "Previously imported batch changed"):
+            self.run_import()
+        self.assertFalse(ingest.read_state(self.database)["health"]["ready"])
+
+    def test_lagging_consumer_refuses_a_retained_suffix_with_a_gap(self):
+        self.append(self.batch)
+        self.run_import()
+        self.append(self.revision())
+        third = self.revision()
+        third.update(sequence_start=3, sequence_end=3)
+        third["changes"][0].update(sequence=3, revision=3)
+        self.append(third)
+        self.manifest["first_sequence"] = 3
+        self.manifest["batches"] = self.manifest["batches"][2:]
+        wire.atomic_bytes(self.feed / "manifest.json", wire.canonical(self.manifest))
+        with self.assertRaisesRegex(ValueError, "sequence gap"):
+            self.run_import()
+        state = ingest.read_state(self.database)
+        self.assertEqual(state["cursor"], 1)
+        self.assertFalse(state["health"]["ready"])
 
     def test_synthetic_stream_requires_optin_even_on_repeat_import(self):
         self.append(self.batch)

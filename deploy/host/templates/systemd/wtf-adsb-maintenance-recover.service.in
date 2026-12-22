@@ -1,0 +1,20 @@
+[Unit]
+Description=Recover an interrupted WTF ADS-B maintenance operation
+Requires=docker.service
+After=docker.service
+ConditionPathExists=|@@PUBLISHER_ROOT@@/.private/container/control/maintenance-backup.json
+ConditionPathExists=|@@PUBLISHER_ROOT@@/.private/container/control/ghost-restore-drill.json
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=@@USER@@
+WorkingDirectory=@@HOST_ROOT@@
+ExecStart=@@HOST_ROOT@@/scripts/wtf_adsb_maintenance_recover.py
+TimeoutStartSec=13min
+Restart=on-failure
+RestartSec=30s
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

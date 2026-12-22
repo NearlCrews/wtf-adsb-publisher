@@ -1,0 +1,180 @@
+"""Offline checks for the coordinated maintenance ordering."""
+
+import hashlib
+import importlib.util
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+SCRIPT = Path("@@HOST_ROOT@@/scripts/wtf_adsb_coordinated_backup.py")
+spec = importlib.util.spec_from_file_location("coordinated_backup", SCRIPT)
+coordinated = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(coordinated)
+
+
+class CoordinatedBackupTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / "manual-backups").mkdir()
+        self.runner = SimpleNamespace(config={})
+        self.events = []
+
+    def test_systemd_recovery_covers_failures_and_reboot(self):
+        unit = Path("@@SYSTEMD_ROOT@@/wtf-adsb-coordinated-backup.service").read_text()
+        recovery = Path("@@SYSTEMD_ROOT@@/wtf-adsb-maintenance-recover.service").read_text()
+        self.assertIn("ExecStopPost=@@HOST_ROOT@@/scripts/wtf_adsb_maintenance_recover.py", unit)
+        self.assertIn("OnFailure=wtf-adsb-maintenance-recover.service", unit)
+        self.assertIn("ConditionPathExists=", recovery)
+        self.assertIn("WantedBy=multi-user.target", recovery)
+
+    def test_backup_fences_and_restores_services_before_drilling_the_copy(self):
+        state = {"cursor": 4}
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.dict(
+                    coordinated.os.environ, {"INVOCATION_ID": "fixture", "WTF_ADSB_BACKUP_MODE": "automatic"}
+                )
+            )
+            stack.enter_context(patch.object(coordinated.os, "umask"))
+            stack.enter_context(patch.object(coordinated, "HOST", self.root))
+            stack.enter_context(patch.object(coordinated, "OWNER_LOCK", self.root / "owner.lock"))
+            stack.enter_context(patch.object(coordinated, "verify_recovery"))
+            stack.enter_context(patch.object(coordinated.jobs, "load_config", return_value={}))
+            stack.enter_context(patch.object(coordinated.jobs, "Runner", return_value=self.runner))
+            stack.enter_context(patch.object(coordinated, "service_states", return_value={"engine": True}))
+            stack.enter_context(
+                patch.object(coordinated.fence, "begin", side_effect=lambda *a: self.events.append("fence"))
+            )
+            stack.enter_context(
+                patch.object(coordinated, "drain", side_effect=lambda *a: self.events.append("drain"))
+            )
+            stack.enter_context(
+                patch.object(
+                    coordinated,
+                    "capture_website",
+                    side_effect=lambda *a: self.events.append("website") or {"images": []},
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    coordinated,
+                    "capture_images",
+                    side_effect=lambda *a: self.events.append("images") or {"images": [], "sha256": "test"},
+                )
+            )
+            stack.enter_context(
+                patch.object(coordinated, "command", side_effect=lambda *a, **k: self.events.append("stop"))
+            )
+            stack.enter_context(
+                patch.object(
+                    coordinated, "capture_local", side_effect=lambda *a: self.events.append("local") or state
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    coordinated.fence, "recover", side_effect=lambda *a: self.events.append("recover")
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    coordinated.local_backup,
+                    "restore",
+                    side_effect=lambda *a: self.events.append("restore") or state,
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    coordinated.website,
+                    "restore_site",
+                    side_effect=lambda *a: self.events.append("site restore"),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    coordinated.website,
+                    "restore_images",
+                    side_effect=lambda *a: self.events.append("image restore") or {},
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    coordinated.ghost_restore,
+                    "restore",
+                    side_effect=lambda *a, **k: self.events.append("ghost restore") or {},
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    coordinated.jobs, "private_json", side_effect=lambda *a: self.events.append("receipt")
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    coordinated, "prune_automatic_backups", side_effect=lambda: self.events.append("prune")
+                )
+            )
+            coordinated.main()
+        self.assertEqual(
+            self.events,
+            [
+                "fence",
+                "drain",
+                "website",
+                "images",
+                "stop",
+                "local",
+                "recover",
+                "restore",
+                "site restore",
+                "image restore",
+                "ghost restore",
+                "receipt",
+                "prune",
+            ],
+        )
+        self.assertEqual(len(list((self.root / "backups").glob("wtf-adsb-coordinated-*"))), 1)
+
+    def test_direct_invocation_is_refused_before_changing_services(self):
+        with patch.dict(coordinated.os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "systemd unit"):
+                coordinated.main()
+
+    def test_invalid_backup_mode_does_not_fence_publisher(self):
+        with (
+            patch.dict(coordinated.os.environ, {"WTF_ADSB_BACKUP_MODE": "unknown"}),
+            patch.object(coordinated.fence, "begin") as begin,
+        ):
+            with self.assertRaisesRegex(ValueError, "backup mode"):
+                coordinated.run_backup()
+        begin.assert_not_called()
+
+    def test_website_capture_verifies_transfer_and_both_archives(self):
+        ghost_content, site_content = b"ghost fixture", b"site fixture"
+        digest = hashlib.sha256(ghost_content).hexdigest()
+
+        def transfer(_ssh, script, destination, **_options):
+            destination.write_bytes(ghost_content if "cat --" in script else site_content)
+
+        with (
+            patch.object(coordinated, "website_ssh", return_value=["ssh"]),
+            patch.object(coordinated, "website_images", return_value=["mysql", "ghost"]),
+            patch.object(coordinated, "archive_names", side_effect=[set(), {"ghost-20261222T000000Z.tar"}]),
+            patch.object(coordinated, "remote_text", side_effect=["", digest + "  path", digest + "  path"]),
+            patch.object(coordinated, "remote_file", side_effect=transfer),
+            patch.object(coordinated.website, "verify_ghost") as check_ghost,
+            patch.object(coordinated.website, "verify_site") as check_site,
+        ):
+            result = coordinated.capture_website(self.root)
+        self.assertEqual(result["ghost_sha256"], digest)
+        self.assertEqual(result["site_sha256"], hashlib.sha256(site_content).hexdigest())
+        check_ghost.assert_called_once_with(self.root / "ghost.tar")
+        check_site.assert_called_once_with(self.root / "site.tar")
+
+
+if __name__ == "__main__":
+    unittest.main()

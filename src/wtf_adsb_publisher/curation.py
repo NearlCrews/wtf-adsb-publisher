@@ -42,14 +42,14 @@ VARIANT_COOLDOWN = 14 * 86400
 WATCHLIST_COOLDOWN = 90 * 86400
 UNREGISTERED_COOLDOWN = 90 * 86400
 # A tailwind speed record and a rated-limit exceedance read alike on any aircraft, so
-# each series takes one story per seven days; a data-conflict story one per 21 days,
+# each series takes one story per seven days; a data-conflict story one per seven days too,
 # and a winds-aloft day one per three days, so a week-long jet stream gives three at most.
 SERIES_COOLDOWN = 7 * 86400
-IDENTITY_SERIES_COOLDOWN = 21 * 86400
+IDENTITY_SERIES_COOLDOWN = 7 * 86400
 WINDS_COOLDOWN = 3 * 86400
-# A go-around reads alike on any aircraft too: one story per seven days. It is a series
+# A go-around reads alike on any aircraft too: one story per three days. It is a series
 # here only (LOCAL_SERIES_KINDS), not in the shared kind registry.
-GO_AROUND_COOLDOWN = 7 * 86400
+GO_AROUND_COOLDOWN = 3 * 86400
 # Registries lag new registrations: an unlisted address waits this long after its first
 # sighting, then for a check the registries answered after that week (type_hold).
 REGISTRY_LAG_SECONDS = 7 * 86400
@@ -785,6 +785,12 @@ def _routine_pair(row, other, routine):
     return other["kind"] in TYPE_IDENTITY_KINDS and (row["type"] in routine or other.get("routine_type"))
 
 
+def _unknown_routine_pair(row, other, routine):
+    return other["kind"] in TYPE_IDENTITY_KINDS and (
+        row.get("routine_type_unknown") or other.get("routine_type_unknown")
+    )
+
+
 def _same_kind(row, other, routine):
     return other["kind"] == row["kind"]
 
@@ -831,6 +837,7 @@ REPEAT_RULES = (
     ("kind_repeat", "address", None, _kind_pair, STORY_COOLDOWN),
     ("vintage_repeat", "address", IDENTITY_KINDS, _vintage_pair, VINTAGE_COOLDOWN),
     ("routine_type", "type", TYPE_IDENTITY_KINDS, _routine_pair, ROUTINE_COOLDOWN),
+    ("routine_type_unknown", "type", TYPE_IDENTITY_KINDS, _unknown_routine_pair, ROUTINE_COOLDOWN),
     (
         "type_repeat",
         "type",
@@ -861,6 +868,9 @@ REPEAT_REASONS = {
     "kind_repeat": f"This aircraft had a story of this kind within {_days(STORY_COOLDOWN)}",
     "type_repeat": f"This aircraft type had a type-match story within {_days(TYPE_COOLDOWN)}",
     "routine_type": f"This locally routine type had an identity story within {_days(ROUTINE_COOLDOWN)}",
+    "routine_type_unknown": (
+        f"A previous story's local type frequency within {_days(ROUTINE_COOLDOWN)} is unavailable"
+    ),
     "watchlist_repeat": f"This aircraft had a watchlist story within {_days(WATCHLIST_COOLDOWN)}",
     "unregistered_repeat": f"This address had an unlisted-address story within {_days(UNREGISTERED_COOLDOWN)}",
     "variant_repeat": f"This aircraft variant, or this State's military type, had a story within {_days(VARIANT_COOLDOWN)}",
@@ -1461,8 +1471,14 @@ def choose(groups, *, audit=True, history=(), novelty=None, descents=None):
     }
     for entry in history:
         if "routine_type" not in entry and entry.get("kind") in TYPE_IDENTITY_KINDS and entry.get("type"):
-            # A prior story without its saved flag gets the routine status of its own date.
-            entry = {**entry, "routine_type": entry["type"] in routine_types(_novelty(novelty, entry["day"]))}
+            # Resolve the prior story on its own date only when those counts exist.
+            counts = _novelty(novelty, entry["day"])
+            if counts is not None and not entry.get("routine_type_unknown"):
+                entry = {
+                    **entry,
+                    "routine_type": entry["type"] in routine_types(counts),
+                    "routine_type_unknown": False,
+                }
         # Every prior story constrains repeats on earlier and later days alike.
         log.add(entry)
         if not entry.get("live"):

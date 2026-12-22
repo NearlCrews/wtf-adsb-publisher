@@ -103,10 +103,10 @@ class PublicationPolicyTests(unittest.TestCase):
                 "series": "identity_conflict",
             }
 
-        # An identity conflict reads the same on any aircraft for 21 days.
+        # An identity conflict reads the same on any aircraft for seven days.
         log = curation.StoryLog([story("a", "aaaaaa", 0)])
-        self.assertEqual(autopilot.repeat_reason(log, story("b", "bbbbbb", 20 * DAY)), "identity_series")
-        self.assertIsNone(autopilot.repeat_reason(log, story("b", "bbbbbb", 22 * DAY)))
+        self.assertEqual(autopilot.repeat_reason(log, story("b", "bbbbbb", 6 * DAY)), "identity_series")
+        self.assertIsNone(autopilot.repeat_reason(log, story("b", "bbbbbb", 8 * DAY)))
 
     def test_a_watchlist_record_without_a_saved_source_joins_no_series(self):
         event = {
@@ -140,12 +140,6 @@ class PublicationPolicyTests(unittest.TestCase):
         _, result = self.publish(at="2026-10-02T18:00:00Z")
         self.assertEqual(result["published"], 1)
 
-    # The engine sends type-day counts for the days of its observations only, so a prior
-    # story without a saved automation.routine_type (bootstrapped records and those staged
-    # from collect_state carry it; this one is staged directly without it) has no counts for
-    # its own date and cannot hold the later story; the live journal path counted every date.
-    # Kept as a known difference of the split.
-    @unittest.expectedFailure
     def test_a_frozen_story_routine_on_its_date_holds_a_later_live_one(self):
         record = self.release(typed(candidate(1, "vintage", 100, address="aaaaaa", day=-20), "DC3"))
         self.assertEqual(record["automation"].get("routine_type"), None)
@@ -160,6 +154,30 @@ class PublicationPolicyTests(unittest.TestCase):
             return curation.type_day_counts(presence, day)
 
         self.assertEqual(self.collect(database, self.now, ledger=self.ledger, novelty=novelty), [])
+
+        # A directly staged candidate must be held by the same uncertainty at publication.
+        autopilot.stage(self.ledger, [later], at=NOW)
+        _, result = self.publish()
+        self.assertEqual(result["published"], 0)
+        self.assertEqual(result["deferred"], 1)
+
+    def test_frozen_story_with_known_nonroutine_type_does_not_hold_another_aircraft(self):
+        record = self.release(typed(candidate(1, "vintage", 100, address="aaaaaa", day=-20), "DC3"))
+        record["automation"]["routine_type"] = False
+        later = typed(candidate(2, "vintage", 100, address="bbbbbb"), "DC3")
+        selected = self.collect(self.database(later), self.now, ledger=self.ledger)
+        self.assertEqual([item["source"]["hex"] for item in selected], ["bbbbbb"])
+        autopilot.stage(self.ledger, selected, at=NOW)
+        _, result = self.publish()
+        self.assertEqual(result["published"], 1)
+
+    def test_malformed_frozen_type_decision_is_not_treated_as_known(self):
+        record = self.release(typed(candidate(1, "vintage", 100, address="aaaaaa", day=-20), "DC3"))
+        later = typed(candidate(2, "vintage", 100, address="bbbbbb"), "DC3")
+        for invalid in (None, "false", 0):
+            with self.subTest(invalid=invalid):
+                record["automation"]["routine_type"] = invalid
+                self.assertEqual(self.collect(self.database(later), self.now, ledger=self.ledger), [])
 
     def test_an_in_place_withdrawal_never_holds_the_aircraft(self):
         """B14 (H3): autopilot._story marks withdrawn records, and curation.StoryLog ignores them."""
@@ -470,7 +488,8 @@ class PublicationPolicyTests(unittest.TestCase):
         self.assertEqual(len(snapshot["events"]), 9)
 
     def test_live_story_keeps_its_primary_finding_on_later_passes(self):
-        self.release(typed(candidate(1, "watch_type", None, address="aaaaaa", day=-5), "DC3"))
+        previous = self.release(typed(candidate(1, "watch_type", None, address="aaaaaa", day=-5), "DC3"))
+        previous["automation"]["routine_type"] = False
         held = typed(candidate(2, "watch_type", None, address="bbbbbb"), "DC3")
         vintage = typed(candidate(3, "vintage", 85, address="bbbbbb"), "DC3")
         alarm = candidate(4, "special_squawk_7700", 7700, address="bbbbbb")

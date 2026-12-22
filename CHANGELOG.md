@@ -7,6 +7,20 @@ versions, and evidence contract versions are tracked separately.
 
 ### Added
 
+- Private inbox checkpoints and explicit restore to a new database. The saved
+  cursor, stream, generation, evidence mode, and batch inventory are checked
+  against the retained feed before recovery.
+- An offline local feed compactor that checks stopped engine state and every
+  listed consumer checkpoint before retiring an acknowledged batch prefix.
+- Private offline state bundles, website restore checks, and configurable host
+  templates for coordinated backups and guarded feed retention.
+- Frozen stories without a saved local type-frequency decision now hold a
+  same-type identity repeat during the 30-day window. Selection and
+  publication use the same conservative rule without claiming the type was routine.
+- An operator-run private inventory finds literal terms in named files and
+  supported nested archives, and flags copies it could not inspect. It does not
+  perform or prove privacy erasure.
+
 - Stories for six engine kinds: winds aloft days, foreign military listings,
   operator first sightings, aerobatic practice, unlisted addresses, and
   racetrack orbits. Each has its wording, facts, limitation lines, and writer
@@ -52,13 +66,15 @@ versions, and evidence contract versions are tracked separately.
 
 ### Changed
 
+- An existing inbox can follow a retained feed suffix after its cursor has
+  covered the removed prefix. A new or lagging inbox still requires recovery.
 - A finding that was never type-checked keeps its selection hold; only a
   failed or outdated check goes stale 30 days after the first sighting.
 - Repeat cooldowns: one story of a kind and one identity story per airframe
   every 60 days; a watch type every 30 days; a notable variant, or a foreign
   military listing of one State and type, every 14 days; watchlist and unlisted
-  address stories every 90 days per airframe; identity conflicts every 21 days
-  per series; winds aloft days every 3 days; and go-arounds every 7 days.
+  address stories every 90 days per airframe; identity conflicts every 7 days
+  per series; winds aloft days every 3 days; and go-arounds every 3 days.
   Operator first sightings are one story per operator designator, so a new
   operator on a common type is its own story, and a locally routine type never
   holds one.
@@ -135,6 +151,9 @@ versions, and evidence contract versions are tracked separately.
   directory in the shared wire check. A home directory is still refused as a
   path of its own, in a `file:` address, or in a query value.
   `wire.PrivacyError`, a `ValueError`, marks refused field names and text.
+- The startup reconciler retries every 30 seconds, at most ten times in 15
+  minutes, when Docker is not answering yet at boot. It failed once and stayed
+  failed before.
 
 ## 0.1.0 (2026-11-01)
 

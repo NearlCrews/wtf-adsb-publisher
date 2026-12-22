@@ -1,0 +1,16 @@
+[Unit]
+Description=Capture a coordinated WTF ADS-B backup and rehearse local restore
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+OnFailure=wtf-adsb-maintenance-recover.service
+
+[Service]
+Type=oneshot
+User=@@USER@@
+WorkingDirectory=@@HOST_ROOT@@
+ExecStart=@@HOST_ROOT@@/scripts/wtf_adsb_coordinated_backup.py
+ExecStopPost=@@HOST_ROOT@@/scripts/wtf_adsb_maintenance_recover.py
+TimeoutStartSec=3h
+TimeoutStopSec=13min
+UMask=0077

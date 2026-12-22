@@ -132,11 +132,10 @@ def _apply(db, batch, approved):
         db.execute("INSERT INTO feed_changes VALUES (?,?)", (change["sequence"], wire.digest(change)))
 
 
-def ingest_directory(
-    export_root, publisher_database, *, allow_synthetic=False, approved_extensions=None, readback=True
-):
-    """Import durably; skip the returned state when a reader will load it separately."""
-    path = Path(publisher_database)
+@contextmanager
+def inbox_lock(database):
+    """Serialize imports and inbox recovery operations for one database."""
+    path = Path(database)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     descriptor = os.open(str(path) + ".ingest.lock", os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(descriptor, "a") as lock:
@@ -144,6 +143,14 @@ def ingest_directory(
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ValueError("Another importer owns this inbox") from error
+        yield
+
+
+def ingest_directory(
+    export_root, publisher_database, *, allow_synthetic=False, approved_extensions=None, readback=True
+):
+    """Import durably; skip the returned state when a reader will load it separately."""
+    with inbox_lock(publisher_database):
         return _ingest_directory(
             export_root,
             publisher_database,
@@ -156,11 +163,12 @@ def ingest_directory(
 def _ingest_directory(
     export_root, publisher_database, *, allow_synthetic=False, approved_extensions=None, readback=True
 ):
-    """Import a complete immutable prefix; never execute content from the feed.
+    """Import an immutable contiguous suffix; never execute content from the feed.
 
     Unknown extension schemas enter durable quarantine and hold new publication.
-    Generation changes and retention gaps require an explicit recovery procedure;
-    this release never silently resets a consumer or infers deletions.
+    An existing consumer can follow a retained suffix only when its durable
+    cursor already covers the removed prefix. New consumers and retention gaps
+    require explicit recovery; this never resets a consumer or infers deletions.
     """
     approved = approved_extensions or {}
     try:
@@ -189,10 +197,8 @@ def _ingest_directory(
                         manifest["updated_at"],
                     ),
                 )
-            if manifest["first_sequence"] != 1:
-                raise ValueError(
-                    "A complete replay history is required; automatic retention recovery is unsupported"
-                )
+            if manifest["first_sequence"] > cursor + 1:
+                raise ValueError("Consumer sequence gap; recovery from retained history is required")
             # Publish a durable incomplete status before committing any new
             # prefix. Other processes must not publish from an intermediate view.
             pending = {**manifest["health"], "ready": False, "complete": False}

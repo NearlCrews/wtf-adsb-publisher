@@ -30,7 +30,8 @@ def state_manifest(directory):
     return result
 
 
-def copy_state(source, destination):
+def copy_private_tree(source, destination):
+    """Copy and verify one quiescent tree with private destination permissions."""
     source, destination = Path(source), Path(destination)
     if source.is_symlink() or destination.is_symlink():
         raise ValueError("Private state migration does not follow symbolic links")
@@ -39,8 +40,6 @@ def copy_state(source, destination):
         raise ValueError("The migration destination must not exist")
     if source == destination or source in destination.parents or destination in source.parents:
         raise ValueError("The migration destination cannot be inside its source")
-    ledger = public_events.read_json(source / "ledger.json")
-    public_events._validate_ledger(ledger)
     original = state_manifest(source)
     shutil.copytree(source, destination, symlinks=True)
     if state_manifest(destination) != original or state_manifest(source) != original:
@@ -65,6 +64,20 @@ def copy_state(source, destination):
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+    return expected
+
+
+def copy_state(source, destination):
+    source, destination = Path(source), Path(destination)
+    if source.is_symlink() or destination.is_symlink():
+        raise ValueError("Private state migration does not follow symbolic links")
+    ledger = public_events.read_json(source / "ledger.json")
+    public_events._validate_ledger(ledger)
+    expected = copy_private_tree(source, destination)
+    copied_ledger = public_events.read_json(destination / "ledger.json")
+    public_events._validate_ledger(copied_ledger)
+    if copied_ledger != ledger:
+        raise ValueError("Source ledger changed during migration")
     public_events.write_json_atomic(
         destination / "migration-receipts" / (str(uuid.uuid4()) + ".json"),
         {
@@ -95,6 +108,15 @@ def main(argv=None):
     )
     status = commands.add_parser("status", help="Report inbox sequence and record counts")
     status.add_argument("--database", type=Path, required=True)
+    checkpoint = commands.add_parser("checkpoint-inbox", help="Back up a complete inbox for feed recovery")
+    checkpoint.add_argument("--database", type=Path, required=True)
+    checkpoint.add_argument("--feed", type=Path, required=True)
+    checkpoint.add_argument("--output", type=Path, required=True)
+    restore = commands.add_parser("restore-inbox", help="Restore a private checkpoint to a new inbox")
+    restore.add_argument("--checkpoint", type=Path, required=True)
+    restore.add_argument("--feed", type=Path, required=True)
+    restore.add_argument("--database", type=Path, required=True)
+    restore.add_argument("--allow-synthetic", action="store_true", help="Offline fixture recovery only")
     budget = commands.add_parser("migrate-budget", help="Copy reservations after old paid writers stop")
     budget.add_argument("--source", type=Path, required=True)
     budget.add_argument("--destination", type=Path, required=True)
@@ -127,6 +149,14 @@ def main(argv=None):
         result = ingest_directory(
             args.feed, args.database, allow_synthetic=args.allow_synthetic, approved_extensions=approved
         )
+    elif args.command == "checkpoint-inbox":
+        from .checkpoint import create
+
+        result = create(args.database, args.feed, args.output)
+    elif args.command == "restore-inbox":
+        from .checkpoint import restore
+
+        result = restore(args.checkpoint, args.feed, args.database, allow_synthetic=args.allow_synthetic)
     else:
         from .ingest import read_state
 

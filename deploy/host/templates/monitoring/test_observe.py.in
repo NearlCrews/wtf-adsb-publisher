@@ -1,0 +1,471 @@
+import importlib.util
+import json
+import smtplib
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+spec = importlib.util.spec_from_file_location("observer", Path(__file__).with_name("observe.py"))
+observer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(observer)
+
+
+class AlertPolicyTests(unittest.TestCase):
+    def test_short_failure_does_not_notify(self):
+        state, event = observer.transition({}, ["feed disconnected"], 1000)
+        self.assertIsNone(event)
+        state, event = observer.transition(state, [], 1200)
+        self.assertIsNone(event)
+        self.assertEqual(state["faults"], {})
+
+    def test_sustained_failure_and_recovery(self):
+        state, _ = observer.transition({}, ["feed disconnected"], 1000)
+        state, event = observer.transition(state, ["feed disconnected"], 1300)
+        self.assertEqual(event[0], "ADS-B needs attention")
+        state.update(notified=state["sustained"], last_notification=1300)
+        state, event = observer.transition(state, ["feed disconnected"], 2000)
+        self.assertIsNone(event)
+        state, event = observer.transition(state, [], 2001)
+        self.assertEqual(event[0], "ADS-B recovered")
+
+    def test_each_failure_has_its_own_window(self):
+        state, _ = observer.transition({}, ["first"], 1000)
+        state, _ = observer.transition(state, ["first", "second"], 1200)
+        state, event = observer.transition(state, ["second"], 1300)
+        self.assertIsNone(event)
+        self.assertEqual(state["faults"]["second"], 1200)
+
+    def test_maintenance_resets_detection_without_notifications(self):
+        state, _ = observer.transition({}, ["feed disconnected"], 1000)
+        state, event = observer.transition(state, ["feed disconnected"], 1400, maintenance=True)
+        self.assertIsNone(event)
+        self.assertEqual(state["faults"], {})
+        self.assertEqual(state["sustained"], [])
+        state, event = observer.transition(state, ["feed disconnected"], 1500)
+        self.assertIsNone(event)
+
+    def test_failed_delivery_can_be_retried(self):
+        state, _ = observer.transition({}, ["fault"], 1000)
+        state, event = observer.transition(state, ["fault"], 1300)
+        self.assertIsNotNone(event)
+        self.assertIsNotNone(observer.transition(state, ["fault"], 1360)[1])
+
+    def test_family_type_emitted_once_and_labels_escaped(self):
+        metrics = observer.Metrics()
+        metrics.add("adsb_messages_total", 12, {"receiver": "1090"}, "counter")
+        metrics.add("adsb_messages_total", 0, {"receiver": '978"'}, "counter")
+        text = metrics.render()
+        self.assertEqual(text.count("# TYPE adsb_messages_total"), 1)
+        self.assertIn('receiver="978\\""', text)
+
+    def test_email_retries_independently_after_desktop_delivery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state"
+            state.mkdir()
+            (root / "textfile").mkdir()
+            config = root / "email.json"
+            config.write_text("{}")
+            (state / "state.json").write_text(json.dumps({"faults": {"fault": 1}}))
+            with (
+                patch.object(observer, "STATE", state),
+                patch.object(observer, "ROOT", root),
+                patch.object(observer, "EMAIL_CONFIG", config),
+                patch.object(observer, "collect", return_value=(observer.Metrics(), ["fault"])),
+                patch.object(observer, "notify", return_value=True) as desktop,
+                patch.object(observer, "notify_email", side_effect=[False, True]) as email,
+                patch.object(observer.time, "time", side_effect=[1000, 1100, 1300]),
+                patch.object(sys, "argv", ["observe.py"]),
+            ):
+                observer.main()
+                observer.main()
+                observer.main()
+            saved = json.loads((state / "state.json").read_text())
+            self.assertEqual(desktop.call_count, 1)
+            self.assertEqual(email.call_count, 2)
+            self.assertEqual(saved["email_notified"], ["fault"])
+            self.assertEqual(saved["email_last_notification"], 1300)
+            self.assertEqual(saved["email_last_send_success"], 1)
+
+    def test_each_channel_gets_its_own_recovery(self):
+        self.assertEqual(
+            observer.notification_event([], {}, ["fault"], 1000, 1600),
+            ("ADS-B recovered", "Reception and feed checks are healthy again."),
+        )
+        self.assertIsNone(observer.notification_event([], {}, [], 0, 1600))
+        self.assertIsNone(observer.notification_event([], {"fault": 1500}, ["fault"], 1000, 1600))
+
+
+class EmailTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.password = root / "password"
+        self.password.write_text("fixture-password\n")
+        self.password.chmod(0o600)
+        self.config = root / "email.json"
+        self.settings = {
+            "host": "smtp.example.com",
+            "port": 587,
+            "security": "starttls",
+            "sender": "sender@example.com",
+            "recipient": "recipient@example.com",
+            "username": "sender@example.com",
+            "password_file": str(self.password),
+        }
+        self.write_config()
+
+    def write_config(self):
+        self.config.write_text(json.dumps(self.settings))
+        self.config.chmod(0o600)
+
+    def test_test_command_uses_the_pending_configuration_without_touching_state(self):
+        with (
+            patch.object(sys, "argv", ["observe.py", "--test-email", "--email-config", str(self.config)]),
+            patch.object(observer, "notify_email", return_value=True) as send,
+            patch.object(observer, "collect", side_effect=AssertionError("Unexpected collection")),
+            patch("builtins.print"),
+        ):
+            observer.main()
+        self.assertEqual(send.call_args.kwargs["config_path"], self.config)
+
+    def test_starttls_authenticates_and_sends_only_the_alert(self):
+        smtp = MagicMock()
+        with (
+            patch.object(observer.smtplib, "SMTP", return_value=smtp),
+            patch.object(observer.ssl, "create_default_context"),
+        ):
+            self.assertTrue(observer.notify_email("Alert", "A fixture fault", config_path=self.config))
+        self.assertEqual(smtp.ehlo.call_count, 2)
+        smtp.starttls.assert_called_once()
+        smtp.login.assert_called_once_with("sender@example.com", "fixture-password")
+        message = smtp.send_message.call_args.args[0]
+        self.assertEqual(str(message["To"]), "recipient@example.com")
+        self.assertEqual(message.get_content().strip(), "A fixture fault")
+
+    def test_tls_uses_ssl_and_does_not_downgrade(self):
+        self.settings.update(security="tls", port=465)
+        self.write_config()
+        smtp = MagicMock()
+        with (
+            patch.object(observer.smtplib, "SMTP_SSL", return_value=smtp),
+            patch.object(observer.ssl, "create_default_context"),
+        ):
+            self.assertTrue(observer.notify_email("Alert", "Test", config_path=self.config))
+        smtp.starttls.assert_not_called()
+        smtp.login.assert_called_once()
+
+    def test_rejects_loose_permissions_and_symlinks(self):
+        self.config.chmod(0o644)
+        with patch.object(observer.smtplib, "SMTP") as smtp:
+            self.assertFalse(observer.notify_email("Alert", "Test", config_path=self.config))
+            smtp.assert_not_called()
+        self.config.chmod(0o600)
+        self.password.chmod(0o644)
+        with patch.object(observer.smtplib, "SMTP") as smtp:
+            self.assertFalse(observer.notify_email("Alert", "Test", config_path=self.config))
+            smtp.assert_not_called()
+        self.password.chmod(0o600)
+        link = self.password.parent / "link"
+        link.symlink_to(self.password)
+        self.settings["password_file"] = str(link)
+        self.write_config()
+        self.assertFalse(observer.notify_email("Alert", "Test", config_path=self.config))
+
+    def test_refuses_password_files_outside_the_private_configuration_directory(self):
+        self.settings["password_file"] = "/tmp/unrelated-private-file"
+        self.write_config()
+        with patch.object(observer.smtplib, "SMTP") as smtp:
+            self.assertFalse(observer.notify_email("Alert", "Test", config_path=self.config))
+            smtp.assert_not_called()
+
+    def test_rejects_invalid_address_and_smtp_failure_without_leaking_details(self):
+        self.settings["recipient"] = "not an address"
+        self.write_config()
+        with patch.object(observer.smtplib, "SMTP") as smtp:
+            self.assertFalse(observer.notify_email("Alert", "Test", config_path=self.config))
+            smtp.assert_not_called()
+        self.settings["recipient"] = "recipient@example.com"
+        self.write_config()
+        with (
+            patch.object(observer.smtplib, "SMTP", side_effect=smtplib.SMTPException("fixture secret")),
+            patch("builtins.print") as output,
+        ):
+            self.assertFalse(observer.notify_email("Alert", "Test", config_path=self.config))
+        self.assertNotIn("fixture secret", str(output.call_args))
+
+
+class PublisherStatusTests(unittest.TestCase):
+    def test_reads_success_and_refuses_malformed_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "status.json"
+            path.write_text(
+                json.dumps({"last_success": "1970-01-01T00:15:50Z", "publication": {"failed": 2}})
+            )
+            with patch.object(observer, "PUBLISHER_STATUS", path):
+                self.assertEqual(observer.publisher_status(), (950, 2, False))
+                path.write_text(
+                    json.dumps({"last_success": "1970-01-01T00:15:50", "publication": {"failed": 0}})
+                )
+                with self.assertRaises(ValueError):
+                    observer.publisher_status()
+
+    def test_weekly_status_rejects_invalid_counts_and_timestamps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "status.json"
+            path.write_text(json.dumps({"last_run": "1970-01-01T00:15:50Z", "result": {"failed": 1}}))
+            with patch.object(observer, "WEEKLY_STATUS", path):
+                self.assertEqual(observer.weekly_status(), (950, 1))
+                for stamp, failed in ((None, 1), ("1970-01-01T00:15:50", 1), ("1970-01-01T00:15:50Z", True)):
+                    path.write_text(json.dumps({"last_run": stamp, "result": {"failed": failed}}))
+                    with self.assertRaises(ValueError):
+                        observer.weekly_status()
+
+
+class CollectionTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(observer, "publisher_status", return_value=(950, 0, False))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch.object(observer, "weekly_status", return_value=(950, 0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_engine_manifest_warns_at_capacity_threshold(self):
+        lines = [
+            f"/{service} {'running healthy' if service == 'adsb-engine' else 'exited none'} 1970-01-01T00:00:01Z"
+            for service in observer.SERVICES
+        ]
+
+        for size, alerted in ((799, False), (800, True)):
+            with self.subTest(size=size):
+
+                def fake(args, timeout=10, measured=size):
+                    if args[1] == "inspect":
+                        return "\n".join(lines)
+                    if "readiness=True" in args[-1]:
+                        return '{"ready": true, "head": 100, "stream": "stream", "generation": "gen", "cursors": [100]}'
+                    return f"{measured} 1000\n"
+
+                with (
+                    patch.object(observer, "command", side_effect=fake),
+                    patch.object(observer, "publisher_feed", return_value=("stream", "gen", 99, 950, True)),
+                ):
+                    metrics, problems = observer.collect(1000)
+                self.assertEqual(
+                    "ADS-B engine: evidence manifest is at least 80 percent full" in problems, alerted
+                )
+                self.assertIn(f"adsb_engine_manifest_bytes {size}", metrics.render())
+                self.assertIn("adsb_engine_manifest_limit_bytes 1000", metrics.render())
+
+    def test_engine_readiness_reports_delivery_backlog(self):
+        lines = [
+            f"/{service} {'running healthy' if service == 'adsb-engine' else 'exited none'} 1970-01-01T00:00:01Z"
+            for service in observer.SERVICES
+        ]
+
+        def fake(args, timeout=10):
+            if args[1] == "inspect":
+                return "\n".join(lines)
+            if "readiness=True" in args[-1]:
+                return '{"ready": false, "head": 100, "stream": "stream", "generation": "gen", "cursors": [99, 95]}'
+            return "100 1000\n"
+
+        with (
+            patch.object(observer, "command", side_effect=fake),
+            patch.object(observer, "publisher_feed", return_value=("stream", "gen", 90, 950, True)),
+        ):
+            metrics, problems = observer.collect(1000)
+        self.assertIn("ADS-B engine: analysis or evidence delivery is not ready", problems)
+        self.assertIn("adsb_engine_ready 0", metrics.render())
+        self.assertIn("adsb_engine_delivery_backlog 5", metrics.render())
+        self.assertIn("adsb_publisher_feed_backlog 10", metrics.render())
+        self.assertIn("adsb_publisher_feed_age_seconds 50", metrics.render())
+
+    def test_stale_publisher_feed_is_reported(self):
+        lines = [
+            f"/{service} {'running healthy' if service == 'adsb-engine' else 'exited none'} 1970-01-01T00:00:01Z"
+            for service in observer.SERVICES
+        ]
+
+        def fake(args, timeout=10):
+            if args[1] == "inspect":
+                return "\n".join(lines)
+            if "readiness=True" in args[-1]:
+                return (
+                    '{"ready": true, "head": 100, "stream": "stream", "generation": "gen", "cursors": [100]}'
+                )
+            return "100 1000\n"
+
+        with (
+            patch.object(observer, "command", side_effect=fake),
+            patch.object(observer, "publisher_feed", return_value=("stream", "gen", 90, 1000, True)),
+        ):
+            _, problems = observer.collect(1000 + observer.PUBLISHER_MAX_AGE + 1)
+        self.assertIn("ADS-B publisher: evidence feed is stale or incomplete", problems)
+
+    def test_publisher_stream_mismatch_is_not_treated_as_a_valid_backlog(self):
+        lines = [
+            f"/{service} {'running healthy' if service == 'adsb-engine' else 'exited none'} 1970-01-01T00:00:01Z"
+            for service in observer.SERVICES
+        ]
+
+        def fake(args, timeout=10):
+            if args[1] == "inspect":
+                return "\n".join(lines)
+            if "readiness=True" in args[-1]:
+                return (
+                    '{"ready": true, "head": 100, "stream": "stream", "generation": "gen", "cursors": [100]}'
+                )
+            return "100 1000\n"
+
+        with (
+            patch.object(observer, "command", side_effect=fake),
+            patch.object(observer, "publisher_feed", return_value=("other", "gen", 90, 950, True)),
+        ):
+            metrics, problems = observer.collect(1000)
+        self.assertIn("ADS-B publisher: evidence feed status unavailable", problems)
+        self.assertNotIn("adsb_publisher_feed_backlog", metrics.render())
+
+    def test_publisher_feed_reads_committed_wal_and_preserves_the_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inbox.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute(
+                    "CREATE TABLE feed_stream(singleton INTEGER,stream_id TEXT,generation TEXT,cursor INTEGER,updated_at TEXT,health TEXT)"
+                )
+                db.execute(
+                    "INSERT INTO feed_stream VALUES(1,?,?,?,?,?)",
+                    (
+                        "stream",
+                        "gen",
+                        4,
+                        "1970-01-01T00:15:50Z",
+                        json.dumps({"ready": True, "complete": True}),
+                    ),
+                )
+                db.commit()
+                with patch.object(observer, "PUBLISHER_INBOX", path):
+                    self.assertEqual(observer.publisher_feed(), ("stream", "gen", 4, 950, True))
+                    db.execute("UPDATE feed_stream SET health='[]'")
+                    db.commit()
+                    with self.assertRaises(ValueError):
+                        observer.publisher_feed()
+
+    def test_publication_failures_raise_a_separate_alert(self):
+        lines = [
+            f"/{service} {'running healthy' if service == 'adsb-engine' else 'exited none'} 1970-01-01T00:00:01Z"
+            for service in observer.SERVICES
+        ]
+
+        def fake(args, timeout=10):
+            if args[1] == "inspect":
+                return "\n".join(lines)
+            if "readiness=True" in args[-1]:
+                return (
+                    '{"ready": true, "head": 100, "stream": "stream", "generation": "gen", "cursors": [100]}'
+                )
+            return "100 1000\n"
+
+        with (
+            patch.object(observer, "command", side_effect=fake),
+            patch.object(observer, "publisher_feed", return_value=("stream", "gen", 100, 950, True)),
+            patch.object(observer, "publisher_status", return_value=(950, 1, False)),
+        ):
+            metrics, problems = observer.collect(1000)
+        self.assertIn("ADS-B publisher: publication is failing or has not succeeded recently", problems)
+        self.assertIn("adsb_publisher_failed_writes 1", metrics.render())
+
+    def test_weekly_research_failures_raise_an_alert(self):
+        lines = [
+            f"/{service} {'running healthy' if service == 'adsb-engine' else 'exited none'} 1970-01-01T00:00:01Z"
+            for service in observer.SERVICES
+        ]
+
+        def fake(args, timeout=10):
+            if args[1] == "inspect":
+                return "\n".join(lines)
+            if "readiness=True" in args[-1]:
+                return (
+                    '{"ready": true, "head": 100, "stream": "stream", "generation": "gen", "cursors": [100]}'
+                )
+            return "100 1000\n"
+
+        with (
+            patch.object(observer, "command", side_effect=fake),
+            patch.object(observer, "publisher_feed", return_value=("stream", "gen", 100, 950, True)),
+            patch.object(observer, "weekly_status", return_value=(950, 1)),
+        ):
+            metrics, problems = observer.collect(1000)
+        self.assertIn("ADS-B publisher: weekly research reported a failure", problems)
+        self.assertIn("adsb_publisher_weekly_failures 1", metrics.render())
+
+    def test_weekly_research_staleness_and_future_clock_are_reported(self):
+        lines = [
+            f"/{service} {'running healthy' if service == 'adsb-engine' else 'exited none'} 1970-01-01T00:00:01Z"
+            for service in observer.SERVICES
+        ]
+
+        def fake(args, timeout=10):
+            if args[1] == "inspect":
+                return "\n".join(lines)
+            if "readiness=True" in args[-1]:
+                return (
+                    '{"ready": true, "head": 100, "stream": "stream", "generation": "gen", "cursors": [100]}'
+                )
+            return "100 1000\n"
+
+        now = 200000
+        for age, alerted in (
+            (observer.WEEKLY_MAX_AGE, False),
+            (observer.WEEKLY_MAX_AGE + 1, True),
+            (-60, False),
+            (-61, True),
+        ):
+            with (
+                self.subTest(age=age),
+                patch.object(observer, "command", side_effect=fake),
+                patch.object(observer, "publisher_feed", return_value=("stream", "gen", 100, now, True)),
+                patch.object(observer, "weekly_status", return_value=(now - age, 0)),
+            ):
+                metrics, problems = observer.collect(now)
+                self.assertEqual("ADS-B publisher: weekly research has not run recently" in problems, alerted)
+                self.assertIn(f"adsb_publisher_weekly_age_seconds {age}", metrics.render())
+
+    def test_quiet_uat_and_disabled_containers_do_not_raise_an_alarm(self):
+        lines = []
+        for service in observer.SERVICES:
+            state = "running healthy" if service in {"dump978", "piaware"} else "exited none"
+            lines.append(f"/{service} {state} 1970-01-01T00:00:01Z")
+
+        def fake(args, timeout=10):
+            import json
+
+            if args[1] == "inspect":
+                return "\n".join(lines)
+            if args[2] == "piaware":
+                return json.dumps(
+                    {
+                        "adept": {"status": "green"},
+                        "mlat": {"status": "green"},
+                        "uat_radio": {"status": "amber"},
+                    }
+                )
+            if args[-1].endswith("/gain"):
+                return "22.9\n"
+            return json.dumps({"now": 1000, "messages": 0, "aircraft": []})
+
+        with patch.object(observer, "command", side_effect=fake):
+            metrics, problems = observer.collect(1000)
+        self.assertEqual(problems, [])
+        self.assertIn('adsb_messages_total{receiver="978"} 0', metrics.render())
+
+
+if __name__ == "__main__":
+    unittest.main()

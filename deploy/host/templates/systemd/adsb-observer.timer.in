@@ -1,0 +1,10 @@
+[Unit]
+Description=Observe ADS-B statistics and feed health every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

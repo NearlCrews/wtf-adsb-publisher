@@ -1,0 +1,400 @@
+#!@@PUBLISHER_ROOT@@/.venv/bin/python
+"""Retire an acknowledged feed prefix after a fresh coordinated backup."""
+
+import importlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ENGINE = Path("@@ENGINE_ROOT@@")
+PUBLISHER = Path("@@PUBLISHER_ROOT@@")
+HOST = Path("@@HOST_ROOT@@")
+sys.path[:0] = [str(ENGINE / "src"), str(PUBLISHER / "src"), str(PUBLISHER), str(HOST / "scripts")]
+compact = importlib.import_module("tools.compact_local_feed")
+backup = importlib.import_module("tools.backup_local_state")
+website = importlib.import_module("tools.website_backup")
+fence = importlib.import_module("tools.maintenance_fence")
+jobs = importlib.import_module("tools.run_container_job")
+coordinated = importlib.import_module("wtf_adsb_coordinated_backup")
+recover = importlib.import_module("wtf_adsb_maintenance_recover")
+checkpoint = importlib.import_module("wtf_adsb_publisher.checkpoint")
+wire = importlib.import_module("wtf_adsb_publisher.wire")
+
+FEED = ENGINE / ".private/runtime/feed"
+STATE = ENGINE / ".private/runtime/state"
+PIN = HOST / "monitoring/private/retention-images.json"
+BACKUPS = HOST / "backups"
+THRESHOLD = 6 * 1024 * 1024
+KEEP_BATCHES = 5000
+KEEP_CHECKPOINTS = 3
+KEEP_FULL_BACKUPS = 3
+OPERATION = re.compile(r"feed-retention-[0-9]{8}T[0-9]{6}Z")
+SNAPSHOT = re.compile(r"wtf-adsb-coordinated-[0-9]{8}T[0-9]{6}Z")
+
+
+def _manifest():
+    return compact._read_manifest(FEED)
+
+
+def _operations():
+    if not BACKUPS.exists():
+        return []
+    if BACKUPS.is_symlink() or not BACKUPS.is_dir():
+        raise ValueError("Invalid automatic backup root")
+    result = []
+    for path in BACKUPS.iterdir():
+        if OPERATION.fullmatch(path.name):
+            if path.is_symlink() or not path.is_dir():
+                raise ValueError("Invalid retention operation directory")
+            if any(
+                (path / name).is_symlink() for name in ("retention.json", "complete.json", "aborted.json")
+            ):
+                raise ValueError("Invalid retention operation marker")
+            result.append(path)
+    return sorted(result)
+
+
+def _pending():
+    return [
+        path
+        for path in _operations()
+        if (path / "retention.json").exists()
+        and not (path / "complete.json").exists()
+        and not (path / "aborted.json").exists()
+    ]
+
+
+def _verified_images(runner):
+    if PIN.is_symlink() or not PIN.is_file():
+        raise ValueError("Retention image approval is missing")
+    pin = jobs.read_json(PIN)
+    if (
+        not isinstance(pin, dict)
+        or set(pin) != {"version", "engine", "publisher"}
+        or type(pin["version"]) is not int
+        or pin["version"] != 1
+        or any(
+            not isinstance(pin[key], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", pin[key])
+            for key in ("engine", "publisher")
+        )
+    ):
+        raise ValueError("Retention image approval is invalid")
+    engine = (
+        coordinated.command(
+            ["docker", "inspect", "--format", "{{.Image}}", "adsb-engine"], stdout=subprocess.PIPE
+        )
+        .stdout.decode()
+        .strip()
+    )
+    publisher, _ = runner.signature()
+    if (engine, publisher) != (pin["engine"], pin["publisher"]):
+        raise ValueError("Running images do not match the verified retention versions")
+
+
+def _consumer_mounts(runner):
+    composition = runner.docker.configuration()
+    for role in jobs.ROLES:
+        mounts = [mount for mount in composition["services"][role]["volumes"] if mount["target"] == "/feed"]
+        if (
+            len(mounts) != 1
+            or not mounts[0].get("read_only")
+            or Path(mounts[0]["source"]).resolve() != FEED.resolve()
+        ):
+            raise ValueError("Publisher feed mount differs from the retained feed")
+    containers = coordinated.command(["docker", "ps", "-aq"], stdout=subprocess.PIPE).stdout.decode().split()
+    if not containers:
+        raise ValueError("Engine container is missing")
+    output = (
+        coordinated.command(
+            ["docker", "inspect", "--format", "{{json .Name}} {{json .Mounts}}", *containers],
+            stdout=subprocess.PIPE,
+        )
+        .stdout.decode()
+        .splitlines()
+    )
+    feed = FEED.resolve()
+    readers = set()
+    for line in output:
+        name, separator, mounts = line.partition(" ")
+        if not separator:
+            raise ValueError("Cannot inspect container mounts")
+        name, mounts = json.loads(name).lstrip("/"), json.loads(mounts)
+        for mount in mounts:
+            source = Path(mount["Source"]).resolve()
+            if source == feed or source.is_relative_to(feed) or feed.is_relative_to(source):
+                readers.add(name)
+    if readers != {"adsb-engine"}:
+        raise ValueError("An unaccounted container also mounts the feed")
+
+
+def _latest_bundle(manifest):
+    root = BACKUPS
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("Invalid automatic backup root")
+    candidates = [
+        path for path in root.iterdir() if SNAPSHOT.fullmatch(path.name) and (path / "bundle.json").is_file()
+    ]
+    if not candidates:
+        raise ValueError("No completed coordinated backup is available")
+    return _verify_bundle(max(candidates), manifest)
+
+
+def _verify_bundle(directory, manifest):
+    if directory.is_symlink():
+        raise ValueError("Invalid coordinated backup directory")
+    if (directory / "bundle.json").is_symlink():
+        raise ValueError("Invalid coordinated backup receipt")
+    receipt = jobs.read_json(directory / "bundle.json")
+    if (
+        not isinstance(receipt, dict)
+        or type(receipt.get("version")) is not int
+        or receipt["version"] != 1
+        or not isinstance(receipt.get("website"), dict)
+        or not isinstance(receipt.get("images"), dict)
+    ):
+        raise ValueError("Invalid coordinated backup receipt")
+    local = backup.inspect(directory / "local")
+    if local != receipt.get("local") or any(
+        local[key] != manifest[key] for key in ("stream_id", "generation")
+    ):
+        raise ValueError("Coordinated backup belongs to a different stream")
+    for name, key in (("ghost.tar", "ghost_sha256"), ("site.tar", "site_sha256")):
+        if (directory / name).is_symlink() or not (directory / name).is_file():
+            raise ValueError("Invalid coordinated website backup")
+        if website.digest(directory / name) != receipt["website"].get(key):
+            raise ValueError("Coordinated website backup changed")
+    if (directory / "images.tar").is_symlink() or not (directory / "images.tar").is_file():
+        raise ValueError("Invalid coordinated image backup")
+    if website.digest(directory / "images.tar") != receipt["images"].get("sha256"):
+        raise ValueError("Coordinated image backup changed")
+    image_restore = receipt.get("image_restore")
+    images = receipt["images"].get("images")
+    website_images = receipt["website"].get("images")
+    if (
+        not isinstance(images, list)
+        or len(images) < 4
+        or any(
+            not isinstance(image, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image) for image in images
+        )
+        or len(set(images)) != len(images)
+        or not isinstance(website_images, list)
+        or any(not isinstance(image, str) for image in website_images)
+        or set(website_images)
+        != {
+            coordinated.ghost_restore.MYSQL.split("@", 1)[1],
+            coordinated.ghost_restore.GHOST.split("@", 1)[1],
+        }
+        or not set(website_images) <= set(images)
+        or not isinstance(image_restore, dict)
+        or image_restore.get("images") != len(images)
+    ):
+        raise ValueError("Coordinated image restore was not verified")
+    if not isinstance(receipt.get("ghost_restore"), dict) or receipt["ghost_restore"].get("tables", 0) < 1:
+        raise ValueError("Coordinated Ghost restore was not verified")
+    return local
+
+
+def _complete(path, result):
+    receipt = path / "retention.json"
+    jobs.private_json(
+        path / "complete.json", {"version": 1, "receipt_sha256": website.digest(receipt), **result}
+    )
+
+
+def _resume_pending(inbox):
+    for directory in _pending():
+        receipt_path = directory / "retention.json"
+        receipt = wire.loads(wire.read_file(directory, "retention.json"))
+        wire.keys(
+            receipt,
+            (
+                "schema",
+                "version",
+                "feed",
+                "stream_id",
+                "generation",
+                "first_before",
+                "first_after",
+                "removed",
+            ),
+        )
+        manifest = _manifest()
+        if (
+            receipt.get("schema") != compact.SCHEMA
+            or type(receipt.get("version")) is not int
+            or receipt["version"] != 1
+            or any(receipt.get(key) != manifest[key] for key in ("stream_id", "generation"))
+            or receipt.get("feed") != str(FEED.resolve())
+        ):
+            raise ValueError("Interrupted retention receipt does not match the feed")
+        prefix = {
+            **manifest,
+            "first_sequence": receipt["first_before"],
+            "head_sequence": receipt["first_after"] - 1,
+            "batches": receipt["removed"],
+        }
+        wire.validate_manifest(prefix)
+        if manifest["first_sequence"] >= receipt["first_after"]:
+            result = compact.resume(
+                STATE, FEED, "publisher", [(inbox, directory / "checkpoint")], receipt_path=receipt_path
+            )
+            _complete(directory, result)
+        elif manifest["first_sequence"] == receipt["first_before"]:
+            removed = receipt["removed"]
+            if not isinstance(removed, list) or not removed or manifest["batches"][: len(removed)] != removed:
+                raise ValueError("Interrupted retention prefix differs from the feed")
+            for entry in removed:
+                compact._verify_batch(FEED, entry)
+            jobs.private_json(
+                directory / "aborted.json", {"version": 1, "receipt_sha256": website.digest(receipt_path)}
+            )
+        else:
+            raise ValueError("Interrupted retention boundary is ambiguous")
+
+
+def _prune_completed():
+    operations = _operations()
+    if len(operations) <= KEEP_CHECKPOINTS:
+        return
+    complete = []
+    for directory in operations:
+        if {path.name for path in directory.iterdir()} != {"checkpoint", "retention.json", "complete.json"}:
+            continue
+        if any(path.is_symlink() for path in directory.rglob("*")):
+            continue
+        saved = directory / "checkpoint"
+        if not saved.is_dir() or {path.name for path in saved.iterdir()} != {
+            "checkpoint.json",
+            "inbox.sqlite3",
+        }:
+            continue
+        try:
+            receipt = jobs.read_json(directory / "complete.json")
+            metadata = jobs.read_json(saved / "checkpoint.json")
+            database = saved / "inbox.sqlite3"
+            valid = (
+                isinstance(receipt, dict)
+                and receipt.get("version") == 1
+                and receipt.get("receipt_sha256") == website.digest(directory / "retention.json")
+                and isinstance(metadata, dict)
+                and metadata.get("schema") == checkpoint.SCHEMA
+                and metadata.get("version") == checkpoint.VERSION
+                and metadata.get("bytes") == database.stat().st_size
+                and metadata.get("sha256") == website.digest(database)
+            )
+        except (OSError, ValueError):
+            continue
+        if not valid:
+            continue
+        complete.append(directory)
+    for directory in complete[:-KEEP_CHECKPOINTS]:
+        shutil.rmtree(directory)
+        jobs.sync_directory(BACKUPS)
+
+
+def _prune_full_backups():
+    directories = sorted(
+        path
+        for path in BACKUPS.iterdir()
+        if SNAPSHOT.fullmatch(path.name) and not path.is_symlink() and path.is_dir()
+    )
+    if len(directories) <= KEEP_FULL_BACKUPS:
+        return
+    expected = {
+        "bundle.json",
+        "ghost.tar",
+        "site.tar",
+        "images.tar",
+        "runtime-files",
+        "inbox-checkpoint",
+        "local",
+        "local-restore-drill",
+        "site-restore-drill",
+    }
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise ValueError("Safe backup pruning is unavailable on this host")
+    manifest = _manifest()
+    completed = []
+    for directory in directories:
+        if {path.name for path in directory.iterdir()} != expected or any(
+            path.is_symlink() for path in directory.iterdir()
+        ):
+            continue
+        try:
+            _verify_bundle(directory, manifest)
+        except (ValueError, OSError, KeyError, TypeError, sqlite3.Error):
+            continue
+        completed.append(directory)
+    for directory in completed[:-KEEP_FULL_BACKUPS]:
+        shutil.rmtree(directory)
+        jobs.sync_directory(BACKUPS)
+
+
+def run_retention():
+    runner = jobs.Runner(jobs.load_config(coordinated.CONFIG))
+    _verified_images(runner)
+    pending = _pending()
+    threshold = (FEED / "manifest.json").stat().st_size >= THRESHOLD
+    if not threshold and not pending:
+        print("Feed retention is below its threshold")
+        return
+    latest = None
+    if threshold:
+        coordinated.command(
+            ["sudo", "-n", "systemctl", "start", "wtf-adsb-coordinated-backup-auto.service"],
+            timeout=4 * 3600,
+        )
+        latest = _latest_bundle(_manifest())
+    with jobs.locked(coordinated.OWNER_LOCK):
+        _verified_images(runner)
+        fence.begin(runner, coordinated.MARKER, coordinated.service_states())
+        coordinated.drain(runner)
+        _consumer_mounts(runner)
+        coordinated.command(
+            ["docker", "compose", "stop", "--timeout", "600", "engine", "discoveries"], cwd=HOST, timeout=1300
+        )
+        inbox = Path(runner.config["publisher_state_directory"]) / "inbox.sqlite3"
+        _resume_pending(inbox)
+        manifest = _manifest()
+        if threshold and (FEED / "manifest.json").stat().st_size >= THRESHOLD:
+            BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            operation = BACKUPS / ("feed-retention-" + stamp)
+            operation.mkdir(mode=0o700)
+            saved = checkpoint.create(inbox, FEED, operation / "checkpoint")
+            boundary = min(saved["cursor"], latest["cursor"])
+            safe = sum(entry["sequence_end"] <= boundary for entry in manifest["batches"])
+            count = min(safe, max(0, len(manifest["batches"]) - KEEP_BATCHES))
+            if count <= 0:
+                raise ValueError("No feed prefix is covered by both checkpoints")
+            result = compact.compact(
+                STATE,
+                FEED,
+                "publisher",
+                [(inbox, operation / "checkpoint")],
+                keep=len(manifest["batches"]) - count,
+                receipt_path=operation / "retention.json",
+            )
+            _complete(operation, result)
+        fence.recover(runner, coordinated.MARKER, recover.restart_services)
+        _prune_completed()
+        _prune_full_backups()
+    print("Feed retention and recovery checks completed")
+
+
+def main():
+    if not os.environ.get("INVOCATION_ID"):
+        raise ValueError("Run retention through its recovery-enabled systemd unit")
+    os.umask(0o077)
+    coordinated.verify_recovery()
+    run_retention()
+
+
+if __name__ == "__main__":
+    main()

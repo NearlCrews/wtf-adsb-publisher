@@ -231,10 +231,12 @@ def _story(record, event, current=None):
         "withdrawn": record["state"] == "withdrawn",
         **_facts(record, event),
     }
-    if "routine_type" in automatic:
-        # The selection's saved decision. Without one, curation works out whether the
-        # type was routine on this story's own date.
-        entry["routine_type"] = bool(automatic["routine_type"])
+    if type(automatic.get("routine_type")) is bool:
+        # Only a saved boolean is a type-frequency decision.
+        entry["routine_type"] = automatic["routine_type"]
+    elif automatic.get("source_kind") == "frozen":
+        # A pre-split story can lack the type-day decision made on its own date.
+        entry["routine_type_unknown"] = True
     source = automatic.get("source")
     if current is not None and source:
         group = current.get(source_association(source, automatic))

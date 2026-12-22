@@ -62,6 +62,26 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(destination.exists())
         self.assertFalse((destination / "migration-receipts").exists())
 
+    def test_state_copy_detects_ledger_change_before_tree_snapshot(self):
+        original_copy = cli.copy_private_tree
+
+        def changing_copy(source, destination):
+            changed = dict(self.ledger, available_from="2026-09-01")
+            public_events.write_json_atomic(source / "ledger.json", changed, private=True)
+            return original_copy(source, destination)
+
+        destination = self.root / "copied"
+        with patch.object(cli, "copy_private_tree", side_effect=changing_copy):
+            with self.assertRaisesRegex(ValueError, "ledger changed"):
+                cli.copy_state(self.source, destination)
+        self.assertFalse((destination / "migration-receipts").exists())
+
+    def test_private_tree_copy_requires_new_destination(self):
+        destination = self.root / "copied"
+        cli.copy_private_tree(self.source, destination)
+        with self.assertRaisesRegex(ValueError, "must not exist"):
+            cli.copy_private_tree(self.source, destination)
+
     def test_ledger_command_creates_private_parents_under_permissive_umask(self):
         ledger = self.root / ".private/events/ledger.json"
         subprocess.run(

@@ -1,0 +1,572 @@
+#!/usr/bin/python3
+"""Collect private ADS-B health metrics and notify the local desktop; never restart services."""
+
+import argparse
+import fcntl
+import json
+import math
+import os
+import re
+import shutil
+import smtplib
+import sqlite3
+import ssl
+import stat
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime
+from email.errors import HeaderParseError
+from email.headerregistry import Address
+from email.message import EmailMessage
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/adsb-observer"))
+SERVICES = (
+    "ultrafeeder",
+    "dump978",
+    "piaware",
+    "fr24",
+    "planewatch",
+    "tailscale-adsb",
+    "adsb-prometheus",
+    "adsb-grafana",
+    "adsb-metrics",
+    "adsb-discoveries",
+    "adsb-engine",
+)
+GRACE = 300
+PUBLISHER_MAX_AGE = 75 * 60
+WEEKLY_MAX_AGE = 48 * 60 * 60
+PUBLISHER_INBOX = Path("/run/adsb-publisher-state/inbox.sqlite3")
+PUBLISHER_STATUS = Path("/run/adsb-publisher-state/status.json")
+WEEKLY_STATUS = Path("/run/adsb-publisher-state/weekly/status.json")
+EMAIL_CONFIG = ROOT / "private" / "email.json"
+EMAIL_RETRY_SECONDS = 300
+ENGINE_READINESS_COMMAND = (
+    "import json; from wtf_adsb_engine.maintenance import health; "
+    "s=health('/config/receiver.toml', readiness=True); "
+    "print(json.dumps({'ready':s['ready'],'head':s['head_sequence'],"
+    "'stream':s['stream_id'],'generation':s['generation'],"
+    "'cursors':[v['cursor'] for v in s['outputs']]}))"
+)
+
+
+def command(args, timeout=10):
+    return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout).stdout
+
+
+def atomic_write(path, text, mode=0o600):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
+        os.fchmod(output.fileno(), mode)
+        output.write(text)
+        temporary = output.name
+    os.replace(temporary, path)
+
+
+class Metrics:
+    def __init__(self):
+        self.families = {}
+
+    def add(self, name, value, labels=None, kind="gauge"):
+        value = float(value)
+        if not math.isfinite(value):
+            return
+        family = self.families.setdefault(name, {"kind": kind, "samples": []})
+        labels = (
+            "{" + ",".join(k + "=" + json.dumps(str(v)) for k, v in (labels or {}).items()) + "}"
+            if labels
+            else ""
+        )
+        family["samples"].append(f"{name}{labels} {value:.12g}")
+
+    def render(self):
+        return (
+            "\n".join(
+                f"# TYPE {name} {family['kind']}\n" + "\n".join(family["samples"])
+                for name, family in sorted(self.families.items())
+            )
+            + "\n"
+        )
+
+
+def publisher_feed():
+    uri = PUBLISHER_INBOX.as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        row = db.execute(
+            "SELECT stream_id,generation,cursor,updated_at,health FROM feed_stream WHERE singleton=1"
+        ).fetchone()
+    if row is None:
+        raise ValueError("Publisher feed is not initialized")
+    stream, generation, cursor, updated_at, health = row
+    if not isinstance(updated_at, str):
+        raise ValueError("Invalid publisher feed timestamp")
+    stamp = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+    if stamp.tzinfo is None or type(cursor) is not int or cursor < 0:
+        raise ValueError("Invalid publisher feed status")
+    health = json.loads(health)
+    if (
+        not isinstance(health, dict)
+        or type(health.get("ready")) is not bool
+        or type(health.get("complete")) is not bool
+    ):
+        raise ValueError("Invalid publisher feed health")
+    return stream, generation, cursor, stamp.timestamp(), health["ready"] and health["complete"]
+
+
+def publisher_status():
+    status = json.loads(PUBLISHER_STATUS.read_bytes())
+    if not isinstance(status, dict) or not isinstance(status.get("last_success"), str):
+        raise ValueError("Publisher has no successful publication pass")
+    stamp = datetime.fromisoformat(status["last_success"].replace("Z", "+00:00"))
+    publication = status.get("publication")
+    if stamp.tzinfo is None or not isinstance(publication, dict):
+        raise ValueError("Invalid publisher status")
+    failed = publication.get("failed")
+    if type(failed) is not int or failed < 0:
+        raise ValueError("Invalid publisher failure count")
+    return stamp.timestamp(), failed, bool(status.get("feed_ingest_error"))
+
+
+def weekly_status():
+    status = json.loads(WEEKLY_STATUS.read_bytes())
+    result = status.get("result") if isinstance(status, dict) else None
+    failed = result.get("failed") if isinstance(result, dict) else None
+    last_run = status.get("last_run") if isinstance(status, dict) else None
+    if type(failed) is not int or failed < 0 or not isinstance(last_run, str):
+        raise ValueError("Invalid weekly publication status")
+    stamp = datetime.fromisoformat(last_run.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError("Invalid weekly publication timestamp")
+    return stamp.timestamp(), failed
+
+
+def collect(now):
+    metrics, problems = Metrics(), []
+    layout = "{{.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}}"
+    states = {}
+    for line in command(["docker", "inspect", "--format", layout, *SERVICES]).splitlines():
+        name, runtime, health, started = line.split()
+        name = name.lstrip("/")
+        age = now - datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp()
+        states[name] = {"runtime": runtime, "health": health, "age": age}
+        metrics.add(
+            "adsb_service_healthy", int(runtime == "running" and health == "healthy"), {"service": name}
+        )
+        if age >= GRACE and runtime in {"running", "restarting", "dead"} and health == "unhealthy":
+            problems.append(f"{name}: container unhealthy")
+
+    def eligible(name):
+        item = states.get(name, {})
+        return item.get("runtime") == "running" and item.get("age", 0) >= GRACE
+
+    probes = {
+        "readsb": ("ultrafeeder", ["cat", "/run/readsb/stats.json"], True),
+        "connections": ("ultrafeeder", ["cat", "/run/readsb/stats.prom"], False),
+        "mlat": ("ultrafeeder", ["cat", "/run/mlat-client/feed.airplanes.live:31090.json"], True),
+        "piaware": ("piaware", ["cat", "/run/piaware/status.json"], True),
+        "uat": ("dump978", ["cat", "/run/skyaware978/aircraft.json"], True),
+        "uat_stats": ("dump978", ["cat", "/run/stats/stats.json"], True),
+        "uat_gain": ("dump978", ["cat", "/var/globe_history/autogain/gain"], False),
+        "fr24": (
+            "fr24",
+            [
+                "python3",
+                "-c",
+                "import json,urllib.request; print(json.dumps({str(p):json.load(urllib.request.urlopen('http://localhost:%d/monitor.json'%p,timeout=3)) for p in [8754,8755]}))",
+            ],
+            True,
+        ),
+        "engine_manifest": (
+            "adsb-engine",
+            [
+                "python",
+                "-c",
+                "from pathlib import Path; from wtf_adsb_engine.wire import MAX_BYTES; print(Path('/feed/manifest.json').stat().st_size, MAX_BYTES)",
+            ],
+            False,
+        ),
+        "engine_readiness": ("adsb-engine", ["python", "-c", ENGINE_READINESS_COMMAND], True),
+    }
+
+    def probe(item):
+        key, (container, args, is_json) = item
+        if states.get(container, {}).get("runtime") != "running":
+            return key, None, None
+        try:
+            value = command(["docker", "exec", container, *args])
+            return key, json.loads(value) if is_json else value, None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return key, None, f"{container}: {key} telemetry unavailable" if eligible(container) else None
+
+    data = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for key, value, problem in pool.map(probe, probes.items()):
+            data[key] = value
+            if problem:
+                problems.append(problem)
+
+    if stats := data.get("readsb"):
+        local = stats["last1min"]["local"]
+        total = stats["total"]["local"]
+        seconds = max(1, stats["last1min"]["end"] - stats["last1min"]["start"])
+        labels = {"receiver": "1090"}
+        fresh = 0 <= now - stats["now"] <= 120
+        advancing = local.get("samples_processed", 0) > 0
+        metrics.add("adsb_receiver_samples_advancing", int(fresh and advancing), labels)
+        if eligible("ultrafeeder") and not (fresh and advancing):
+            problems.append("1090 receiver: samples stopped or telemetry stale")
+        for name, value in {
+            "messages_total": sum(total["accepted"]),
+            "strong_messages_total": total["strong_signals"],
+            "samples_lost_total": total["samples_lost"],
+            "samples_dropped_total": total["samples_dropped"],
+        }.items():
+            metrics.add("adsb_" + name, value, labels, "counter")
+        metrics.add("adsb_messages_per_second", sum(local["accepted"]) / seconds, labels)
+        metrics.add(
+            "adsb_positions_total", stats["total"]["position_count_total"], {"source": "map"}, "counter"
+        )
+        metrics.add(
+            "adsb_strong_signal_percent",
+            100 * local["strong_signals"] / max(1, sum(local["accepted"])),
+            labels,
+        )
+        metrics.add("adsb_range_meters", stats["last1min"]["max_distance"], {"source": "map"})
+        metrics.add(
+            "adsb_aircraft", stats["aircraft_with_pos"] + stats["aircraft_without_pos"], {"source": "map"}
+        )
+        metrics.add("adsb_gain_db", stats["gain_db"], labels)
+        for field in ("signal", "noise", "peak_signal"):
+            metrics.add("adsb_signal_dbfs", local[field], {**labels, "kind": field})
+        for kind, count in stats.get("aircraft_count_by_type", {}).items():
+            metrics.add("adsb_aircraft_by_type", count, {"type": kind})
+        for kind, count in stats["total"].get("position_count_by_type", {}).items():
+            metrics.add("adsb_positions_by_type_total", count, {"type": kind}, "counter")
+
+    if data.get("connections") is not None:
+        match = re.search(
+            r'readsb_net_connector_status\{host="feed.airplanes.live",port="30004"\}\s+(-?[0-9.]+)',
+            data["connections"],
+        )
+        connected = bool(match and float(match[1]) > 0)
+        metrics.add("adsb_feed_connected", int(connected), {"feed": "Airplanes.live", "band": "1090+978"})
+        if eligible("ultrafeeder") and not connected:
+            problems.append("Airplanes.live: feed disconnected")
+
+    if mlat := data.get("mlat"):
+        labels = {"network": "Airplanes.live"}
+        metrics.add("adsb_mlat_peers", mlat["peer_count"], labels)
+        metrics.add("adsb_mlat_good_sync_percent", mlat["good_sync_percentage_last_hour"], labels)
+        metrics.add("adsb_mlat_outlier_percent", mlat["outlier_percent"], labels)
+        if eligible("ultrafeeder") and (now - mlat["now"] > 180 or mlat.get("bad_sync_timeout", 0) >= 180):
+            problems.append("Airplanes.live: MLAT telemetry stale or synchronization failing")
+
+    if piaware := data.get("piaware"):
+        connected = piaware.get("adept", {}).get("status") == "green"
+        metrics.add("adsb_feed_connected", int(connected), {"feed": "FlightAware", "band": "1090+978"})
+        metrics.add(
+            "adsb_mlat_synchronized",
+            int(piaware.get("mlat", {}).get("status") == "green"),
+            {"network": "FlightAware"},
+        )
+        if eligible("piaware") and not connected:
+            problems.append("FlightAware: feed disconnected")
+        # An amber UAT status is expected when no aircraft have transmitted recently.
+
+    for port, band in (("8754", "1090"), ("8755", "978")):
+        if info := (data.get("fr24") or {}).get(port):
+            connected = info.get("feed_status") == "connected"
+            labels = {"feed": "Flightradar24", "band": band}
+            metrics.add("adsb_feed_connected", int(connected), labels)
+            metrics.add("adsb_feed_aircraft", info.get("feed_num_ac_tracked", 0), labels)
+            metrics.add(
+                "adsb_ntp_last_success_age_seconds",
+                info.get("timing_time_since_last_success", 0),
+                {"band": band},
+            )
+            if eligible("fr24") and not connected:
+                problems.append(f"Flightradar24 {band}: feed disconnected")
+
+    if uat := data.get("uat"):
+        aircraft = [a for a in uat.get("aircraft", []) if a.get("seen", 999) < 60]
+        metrics.add("adsb_aircraft", len(aircraft), {"source": "978"})
+        metrics.add("adsb_messages_total", uat["messages"], {"receiver": "978"}, "counter")
+        if eligible("dump978") and now - uat["now"] > 120:
+            problems.append("UAT receiver: telemetry stale")
+    if data.get("uat_gain") is not None:
+        metrics.add("adsb_gain_db", float(data["uat_gain"].strip()), {"receiver": "978"})
+    if (uat_stats := data.get("uat_stats")) and "last_1min" in uat_stats:
+        recent = uat_stats["last_1min"]
+        metrics.add("adsb_range_meters", recent["max_distance_m"], {"source": "978"})
+        metrics.add(
+            "adsb_strong_signal_percent",
+            100 * recent["strong_raw_messages"] / max(1, recent["total_raw_messages"]),
+            {"receiver": "978"},
+        )
+
+    # Plane.watch's supplied health check validates both ADS-B and MLAT tunnels.
+    if "planewatch" in states:
+        metrics.add(
+            "adsb_feed_connected",
+            int(states["planewatch"]["health"] == "healthy"),
+            {"feed": "Plane.watch", "band": "1090+978"},
+        )
+    if data.get("engine_manifest") is not None:
+        size, limit = map(int, data["engine_manifest"].split())
+        if size < 0 or limit <= 0:
+            raise ValueError("Invalid engine manifest size")
+        metrics.add("adsb_engine_manifest_bytes", size)
+        metrics.add("adsb_engine_manifest_limit_bytes", limit)
+        if eligible("adsb-engine") and size / limit >= 0.8:
+            problems.append("ADS-B engine: evidence manifest is at least 80 percent full")
+    if (readiness := data.get("engine_readiness")) is not None:
+        head, cursors = readiness["head"], readiness["cursors"]
+        if (
+            type(readiness["ready"]) is not bool
+            or type(head) is not int
+            or head < 0
+            or not isinstance(cursors, list)
+            or any(type(cursor) is not int or not 0 <= cursor <= head for cursor in cursors)
+        ):
+            raise ValueError("Invalid engine readiness")
+        metrics.add("adsb_engine_ready", int(readiness["ready"]))
+        if cursors:
+            metrics.add("adsb_engine_delivery_backlog", head - min(cursors))
+        if eligible("adsb-engine") and not readiness["ready"]:
+            problems.append("ADS-B engine: analysis or evidence delivery is not ready")
+        try:
+            stream, generation, cursor, stamp, ready = publisher_feed()
+            if stream != readiness["stream"] or generation != readiness["generation"] or cursor > head:
+                raise ValueError("Publisher feed continuity differs from the engine")
+            age = now - stamp
+            metrics.add("adsb_publisher_feed_age_seconds", age)
+            metrics.add("adsb_publisher_feed_backlog", head - cursor)
+            metrics.add("adsb_publisher_feed_ready", int(ready))
+            if eligible("adsb-engine") and (not ready or not -60 <= age <= PUBLISHER_MAX_AGE):
+                problems.append("ADS-B publisher: evidence feed is stale or incomplete")
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            if eligible("adsb-engine"):
+                problems.append("ADS-B publisher: evidence feed status unavailable")
+        try:
+            succeeded, failed, ingest_error = publisher_status()
+            age = now - succeeded
+            metrics.add("adsb_publisher_success_age_seconds", age)
+            metrics.add("adsb_publisher_failed_writes", failed)
+            if eligible("adsb-engine") and (not -60 <= age <= PUBLISHER_MAX_AGE or failed or ingest_error):
+                problems.append("ADS-B publisher: publication is failing or has not succeeded recently")
+        except (OSError, ValueError, TypeError, KeyError):
+            if eligible("adsb-engine"):
+                problems.append("ADS-B publisher: publication status unavailable")
+        try:
+            stamp, failed = weekly_status()
+            age = now - stamp
+            metrics.add("adsb_publisher_weekly_failures", failed)
+            metrics.add("adsb_publisher_weekly_age_seconds", age)
+            if eligible("adsb-engine") and failed:
+                problems.append("ADS-B publisher: weekly research reported a failure")
+            if eligible("adsb-engine") and not -60 <= age <= WEEKLY_MAX_AGE:
+                problems.append("ADS-B publisher: weekly research has not run recently")
+        except (OSError, ValueError, TypeError, KeyError):
+            if eligible("adsb-engine"):
+                problems.append("ADS-B publisher: weekly status unavailable")
+    disk = shutil.disk_usage("/opt/adsb")
+    metrics.add("adsb_storage_size_bytes", disk.total)
+    metrics.add("adsb_storage_free_bytes", disk.free)
+    if disk.free / disk.total < 0.15:
+        problems.append("ADS-B storage: less than 15 percent free")
+    return metrics, sorted(set(problems))
+
+
+def transition(previous, problems, now, maintenance=False):
+    """Require five continuous minutes of each fault, with ten-minute notification cooldown."""
+    if maintenance:
+        return {**previous, "faults": {}, "sustained": [], "observed_at": now}, None
+    first = previous.get("faults", {})
+    faults = {problem: first.get(problem, now) for problem in problems}
+    sustained = sorted(problem for problem, stamp in faults.items() if now - stamp >= GRACE)
+    event = notification_event(
+        sustained, faults, previous.get("notified", []), previous.get("last_notification", 0), now
+    )
+    result = {**previous, "faults": faults, "sustained": sustained, "observed_at": now}
+    return result, event
+
+
+def notification_event(sustained, faults, notified, last_notification, now):
+    if sustained != notified and now - last_notification >= 600:
+        if sustained:
+            return "ADS-B needs attention", "\n".join(sustained)
+        if notified and not faults:
+            return "ADS-B recovered", "Reception and feed checks are healthy again."
+    return None
+
+
+def private_file(path):
+    """Read an owner-only regular file without following a final symlink."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("Email configuration must be owner-only")
+        data = stream.read(65537)
+    if len(data) > 65536:
+        raise ValueError("Email configuration exceeds the size limit")
+    return data
+
+
+def email_configuration(path=None):
+    path = EMAIL_CONFIG if path is None else Path(path)
+    config = json.loads(private_file(path))
+    required = {"host", "port", "security", "sender", "recipient", "username", "password_file"}
+    if not isinstance(config, dict) or set(config) != required:
+        raise ValueError("Invalid email configuration")
+    if (
+        not isinstance(config["host"], str)
+        or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", config["host"])
+        or type(config["port"]) is not int
+        or not 1 <= config["port"] <= 65535
+        or config["security"] not in {"tls", "starttls"}
+        or not isinstance(config["username"], str)
+        or not config["username"]
+        or "\n" in config["username"]
+        or "\r" in config["username"]
+        or not isinstance(config["password_file"], str)
+        or not Path(config["password_file"]).is_absolute()
+        or Path(config["password_file"]).parent != Path(path).parent
+    ):
+        raise ValueError("Invalid SMTP settings")
+    for field in ("sender", "recipient"):
+        if not isinstance(config[field], str) or Address(addr_spec=config[field]).addr_spec != config[field]:
+            raise ValueError("Invalid email address")
+    return config
+
+
+def notify_email(title, body, *, config_path=None):
+    """Send a plain-text alert over authenticated, certificate-verified TLS."""
+    try:
+        config = email_configuration(config_path)
+        password = private_file(config["password_file"]).decode("utf-8").rstrip("\r\n")
+        if not password or "\n" in password or "\r" in password:
+            raise ValueError("Invalid SMTP credential")
+        message = EmailMessage()
+        message["From"] = config["sender"]
+        message["To"] = config["recipient"]
+        message["Subject"] = title
+        message.set_content(body)
+        context = ssl.create_default_context()
+        if config["security"] == "tls":
+            client = smtplib.SMTP_SSL(config["host"], config["port"], timeout=10, context=context)
+        else:
+            client = smtplib.SMTP(config["host"], config["port"], timeout=10)
+        with client:
+            if config["security"] == "starttls":
+                client.ehlo()
+                client.starttls(context=context)
+                client.ehlo()
+            client.login(config["username"], password)
+            client.send_message(message)
+        return True
+    except (OSError, ValueError, TypeError, KeyError, UnicodeError, HeaderParseError, smtplib.SMTPException):
+        print("ADS-B email notification failed.", flush=True)
+        return False
+
+
+def notify(title, body):
+    environment = {
+        **os.environ,
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+        "XDG_RUNTIME_DIR": "/run/user/1000",
+    }
+    try:
+        subprocess.run(
+            ["/usr/bin/notify-send", "--app-name=ADS-B", "--urgency=normal", title, body],
+            env=environment,
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-notify", action="store_true")
+    parser.add_argument("--test-email", action="store_true")
+    parser.add_argument("--email-config", type=Path, help="configuration to test without activating it")
+    args = parser.parse_args()
+    if args.email_config and not args.test_email:
+        parser.error("--email-config requires --test-email")
+    if args.no_notify and args.test_email:
+        parser.error("--no-notify cannot be combined with --test-email")
+    os.umask(0o077)
+    if args.test_email:
+        if not notify_email(
+            "ADS-B email test", "This is a test of ADS-B email alerts.", config_path=args.email_config
+        ):
+            raise SystemExit(1)
+        print("ADS-B test email sent.")
+        return
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (STATE / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        now = time.time()
+        path = STATE / "state.json"
+        previous = json.loads(path.read_text()) if path.exists() else {}
+        maintenance = (
+            Path("/run/os-maintenance/in-progress").exists()
+            or Path("/run/docker-compose-auto-update").exists()
+        )
+        try:
+            metrics, problems = collect(now)
+            metrics.add("adsb_observer_success", 1)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            metrics, problems = Metrics(), ["ADS-B telemetry collection unavailable"]
+            metrics.add("adsb_observer_success", 0)
+            print(f"Observation failed ({type(error).__name__}); no services were changed", flush=True)
+        metrics.add("adsb_observer_timestamp_seconds", now)
+        metrics.add("adsb_maintenance", int(maintenance))
+        state, event = transition(previous, problems, now, maintenance)
+        metrics.add("adsb_sustained_faults", len(state.get("sustained", [])))
+        metrics.add("adsb_email_alert_configured", int(EMAIL_CONFIG.is_file()))
+        if event:
+            print(event[0] + ": " + event[1].replace("\n", "; "), flush=True)
+            if not args.no_notify and notify(*event):
+                state.update(notified=state.get("sustained", []), last_notification=now)
+        email_event = (
+            None
+            if maintenance
+            else notification_event(
+                state.get("sustained", []),
+                state.get("faults", {}),
+                previous.get("email_notified", []),
+                previous.get("email_last_notification", 0),
+                now,
+            )
+        )
+        if (
+            email_event
+            and not args.no_notify
+            and EMAIL_CONFIG.is_file()
+            and now - previous.get("email_last_attempt", 0) >= EMAIL_RETRY_SECONDS
+        ):
+            state["email_last_attempt"] = now
+            sent = notify_email(*email_event)
+            state["email_last_send_success"] = int(sent)
+            if sent:
+                state.update(email_notified=state.get("sustained", []), email_last_notification=now)
+        if "email_last_send_success" in state:
+            metrics.add("adsb_email_last_send_success", state["email_last_send_success"])
+        atomic_write(path, json.dumps(state, indent=2) + "\n")
+        atomic_write(ROOT / "textfile" / "adsb.prom", metrics.render(), mode=0o644)
+
+
+if __name__ == "__main__":
+    main()

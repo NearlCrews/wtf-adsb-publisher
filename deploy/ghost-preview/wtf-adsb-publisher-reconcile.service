@@ -4,6 +4,9 @@
 [Unit]
 Description=Reconcile existing WTF ADS-B publisher containers after startup
 After=network-online.target
+# Docker may not answer yet when the user manager starts at boot.
+StartLimitIntervalSec=900
+StartLimitBurst=10
 
 [Service]
 Type=oneshot
@@ -12,6 +15,8 @@ ExecStart=/usr/bin/python3 %h/src/wtf-adsb-publisher/tools/run_container_job.py 
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 UMask=0077
 TimeoutStartSec=infinity
+Restart=on-failure
+RestartSec=30
 Nice=10
 
 [Install]

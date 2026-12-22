@@ -1,0 +1,10 @@
+[Unit]
+Description=Check WTF ADS-B feed retention daily
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

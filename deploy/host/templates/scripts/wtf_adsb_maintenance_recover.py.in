@@ -1,0 +1,44 @@
+#!@@PUBLISHER_ROOT@@/.venv/bin/python
+"""Recover this host's interrupted publisher maintenance operation."""
+
+import importlib
+import subprocess
+import sys
+from pathlib import Path
+
+PUBLISHER = Path("@@PUBLISHER_ROOT@@")
+sys.path.insert(0, str(PUBLISHER))
+fence = importlib.import_module("tools.maintenance_fence")
+jobs = importlib.import_module("tools.run_container_job")
+ghost_restore = importlib.import_module("tools.restore_ghost_backup")
+
+CONFIG = PUBLISHER / ".private/container/jobs.json"
+MARKER = PUBLISHER / ".private/container/control/maintenance-backup.json"
+COMPOSE = Path("@@HOST_ROOT@@")
+GHOST_MARKER = PUBLISHER / ".private/container/control/ghost-restore-drill.json"
+OWNER_LOCK = PUBLISHER / ".private/container/control/maintenance-owner.lock"
+
+
+def restart_services(running):
+    services = [name for name in ("engine", "discoveries") if running[name]]
+    if services:
+        subprocess.run(
+            ["docker", "compose", "start", "--wait", "--wait-timeout", "600", *services],
+            cwd=COMPOSE,
+            timeout=720,
+            check=True,
+        )
+
+
+def main():
+    runner = jobs.Runner(jobs.load_config(CONFIG))
+    with jobs.locked(OWNER_LOCK):
+        try:
+            recovered = fence.recover(runner, MARKER, restart_services)
+        finally:
+            ghost_restore.cleanup(GHOST_MARKER, (COMPOSE / "manual-backups", COMPOSE / "backups"))
+    print("Interrupted maintenance recovered" if recovered else "No interrupted maintenance")
+
+
+if __name__ == "__main__":
+    main()

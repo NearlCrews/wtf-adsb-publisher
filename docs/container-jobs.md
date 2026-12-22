@@ -120,7 +120,9 @@ against those records and Ghost inventory before changing job metadata.
 The [startup
 reconciler](../deploy/ghost-preview/wtf-adsb-publisher-reconcile.service)
 handles existing jobs only, including while launches are fenced. It never
-creates or starts paid work and does not wait behind running jobs. Each normal
+creates or starts paid work and does not wait behind running jobs. At boot it
+retries every 30 seconds, at most ten times in 15 minutes, until Docker
+answers. Each normal
 timer also reconciles the other roles before running its own job, so completed
 orphan jobs are found without waiting for their own next scheduled time.
 Successful weekly completion leaves a durable marker in `pending-followups/`

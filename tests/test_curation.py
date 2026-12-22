@@ -599,7 +599,7 @@ class NewCooldowns(unittest.TestCase):
         self.assertEqual(curation.TYPE_COOLDOWN, 30 * 86400)
         self.assertEqual(curation.VARIANT_COOLDOWN, 14 * 86400)
         self.assertEqual(curation.WATCHLIST_COOLDOWN, 90 * 86400)
-        self.assertEqual(curation.IDENTITY_SERIES_COOLDOWN, 21 * 86400)
+        self.assertEqual(curation.IDENTITY_SERIES_COOLDOWN, 7 * 86400)
         self.assertEqual(curation.WINDS_COOLDOWN, 3 * 86400)
         self.assertEqual(curation.UNREGISTERED_COOLDOWN, 90 * 86400)
         self.assertEqual(curation.REGISTRY_LAG_SECONDS, 7 * 86400)
@@ -628,15 +628,15 @@ class NewCooldowns(unittest.TestCase):
             log.repeat(candidate_row(kind="unregistered_address", address="a1b2c3", start=91 * 86400))
         )
 
-    def test_identity_conflict_series_is_21_days(self):
+    def test_identity_conflict_series_is_7_days(self):
         log = curation.StoryLog()
         log.add(prior_story(kind="identity_conflict", address="aaaaaa", start=0, live=True))
         self.assertEqual(
-            log.repeat(candidate_row(kind="identity_conflict", address="bbbbbb", start=10 * 86400)),
+            log.repeat(candidate_row(kind="identity_conflict", address="bbbbbb", start=6 * 86400)),
             "identity_series",
         )
         self.assertIsNone(
-            log.repeat(candidate_row(kind="identity_conflict", address="bbbbbb", start=22 * 86400))
+            log.repeat(candidate_row(kind="identity_conflict", address="bbbbbb", start=8 * 86400))
         )
 
     def test_winds_aloft_series_is_3_days(self):
@@ -706,19 +706,19 @@ class NewCooldowns(unittest.TestCase):
         )
         self.assertIsNone(log.repeat(candidate_row(kind="watch_type", address="a1b2c3", start=61 * 86400)))
 
-    def test_go_around_series_is_7_days(self):
-        self.assertEqual(curation.GO_AROUND_COOLDOWN, 7 * 86400)
+    def test_go_around_series_is_3_days(self):
+        self.assertEqual(curation.GO_AROUND_COOLDOWN, 3 * 86400)
         self.assertEqual(
             curation.facts(_story_event("possible_go_around", "aaaaaa"))["series"], "possible_go_around"
         )
         log = curation.StoryLog()
         log.add(prior_story(kind="possible_go_around", address="aaaaaa", start=0))
         self.assertEqual(
-            log.repeat(candidate_row(kind="possible_go_around", address="bbbbbb", start=6 * 86400)),
+            log.repeat(candidate_row(kind="possible_go_around", address="bbbbbb", start=2 * 86400)),
             "go_around_series",
         )
         self.assertIsNone(
-            log.repeat(candidate_row(kind="possible_go_around", address="bbbbbb", start=8 * 86400))
+            log.repeat(candidate_row(kind="possible_go_around", address="bbbbbb", start=4 * 86400))
         )
 
     def test_a_subjectless_story_takes_no_address_repeat(self):
@@ -815,6 +815,15 @@ class NewCooldowns(unittest.TestCase):
         for kind, (reason, seconds) in curation.ADDRESS_WINDOWS.items():
             with self.subTest(kind=kind):
                 self.assertIn(f"{seconds // 86400} days", curation.REPEAT_REASONS[reason])
+
+    def test_unknown_frozen_type_frequency_is_scoped_to_its_type_and_window(self):
+        previous = prior_story(kind="vintage", address="a00001", start=0)
+        previous["routine_type_unknown"] = True
+        log = curation.StoryLog([previous])
+        row = candidate_row(kind="vintage", address="a00002", start=29 * 86400)
+        self.assertEqual(log.repeat(row), "routine_type_unknown")
+        self.assertIsNone(log.repeat({**row, "start": 30 * 86400}))
+        self.assertIsNone(log.repeat({**row, "type": "A388"}))
 
     def test_facts_name_the_subjects_once(self):
         winds = curation.facts({"hex": "aaaaaa", "kind": "winds_aloft_day", "evidence": {}})

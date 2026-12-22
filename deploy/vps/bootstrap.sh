@@ -49,7 +49,8 @@ if [[ ! -e /swapfile ]]; then
     chmod 0600 /swapfile
     mkswap /swapfile
 fi
-if ! swapon --show=NAME --noheadings | grep -Fxq /swapfile; then
+active_swap=$(swapon --show=NAME --noheadings)
+if ! grep -Fxq /swapfile <<<"$active_swap"; then
     swapon /swapfile
 fi
 if ! grep -Eq '^/swapfile[[:space:]]' /etc/fstab; then

@@ -59,7 +59,7 @@ if [[ -e $stopped_marker ]]; then
     start_ghost
 fi
 # An empty gzip stream is not an empty file; require mysqldump's final line.
-gzip -dc "$work_dir/ghost.sql.gz" | tail -n 1 | grep -q '^-- Dump completed' ||
+gzip -dc "$work_dir/ghost.sql.gz" | tail -n 1 | grep '^-- Dump completed' >/dev/null ||
     { echo 'The MySQL dump is incomplete; no archive was written.' >&2; exit 1; }
 tar -czf "$work_dir/configuration.tar.gz" \
     .env compose.yaml Caddyfile tailscale secrets backup.sh wtf-adsb-backup*
