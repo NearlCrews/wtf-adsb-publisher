@@ -188,7 +188,7 @@ def _archive_kind(name, stream):
 
 def _decompressor(kind, stream):
     if kind == "gzip":
-        return gzip.GzipFile(fileobj=stream)
+        return gzip.GzipFile(fileobj=stream, mode="rb")
     if kind == "zstd" and zstd is not None:
         return zstd.ZstdFile(stream, options={zstd.DecompressionParameter.window_log_max: 28})
     raise ValueError("Unsupported compression")

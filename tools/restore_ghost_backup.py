@@ -17,7 +17,7 @@ from tools import run_container_job as jobs
 from tools import website_backup
 
 MYSQL = "mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b"
-GHOST = "ghost:6-alpine@sha256:cd617a0901e659cda978b9063f449535d105f5f1a0340ffac415db2c42d22606"
+GHOST = "ghost:6-alpine@sha256:da2b390ea846189117828a85531ce9720ae25823e179815c1e2dbe6241945ceb"
 LABEL = "org.wtf-adsb.restore-drill"
 
 

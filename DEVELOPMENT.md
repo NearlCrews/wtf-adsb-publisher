@@ -8,9 +8,9 @@ start with the [README](README.md).
 
 Use Linux x64 with Git, GNU Make, ShellCheck,
 [uv](https://docs.astral.sh/uv/getting-started/installation/), Docker Engine with
-the Compose plugin, and Node.js 24 with npm. The validated toolchain is Python
-3.14.9, Node 24.22.1, and npm 12.2.0. GScan requires the Node 24 line; the
-[dependency audit](docs/dependency-audit-2026-10-08.md) records the
+the Compose plugin, and Node.js 26 with npm. The validated toolchain is Python
+3.15.3, Node 26.15.1, and npm 12.2.3. GScan supports the Node 26 line; the
+[dependency audit](docs/dependency-audit-2026-12-22.md) records the
 compatibility constraints. The package declares Python 3.12 or newer, and the
 full checks use the interpreter pinned in `.python-version`.
 
@@ -36,7 +36,7 @@ Chromium and pulls the pinned Ghost and Caddy test images.
 `make check` runs Python, configuration, and asset lint; documentation links;
 evidence and publication tests; theme builds with GScan, replay, and browser
 accessibility checks; the offline Ghost privacy check; and source and wheel
-builds with an installed-wheel smoke test. It needs Docker, ShellCheck, Node 24,
+builds with an installed-wheel smoke test. It needs Docker, ShellCheck, Node 26,
 and the Chromium build from `make prepare-checks`, but no engine checkout,
 receiver, Ghost credentials, or OpenAI key. Tests use synthetic evidence and
 mocked paid providers, and they never spend AI credits. The Ghost audit runs
@@ -175,7 +175,7 @@ the exact paths.
 
 ## Dependencies
 
-`.venv/bin/python tools/check_dependencies.py --node-major 24` compares the pins
+`.venv/bin/python tools/check_dependencies.py --node-major 26` compares the pins
 with current upstream releases over the network and changes nothing. `uv.lock`
 is authoritative for Python; keep `requirements-dev.txt` consistent with it. The
 browser version and checksum are in `tools/ghost-theme/browser-version.json`.

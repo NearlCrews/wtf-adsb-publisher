@@ -122,6 +122,30 @@ def check_pin(pin, node_major=None, fetch=fetch_json):
                 info = fetch(f"https://pypi.org/pypi/{quoted_name}/{latest}/json")["info"]
             result["requires_python"] = info.get("requires_python")
             result["license"] = info.get("license_expression") or info.get("license")
+        elif pin.ecosystem == "npm" and pin.name == "node":
+            url = "https://nodejs.org/dist/index.json"
+            versions = [
+                Version(entry["version"].removeprefix("v"))
+                for entry in fetch(url)
+                if re.fullmatch(r"v\d+\.\d+\.\d+", entry["version"])
+            ]
+            if not versions:
+                raise ValueError("No stable Node release found")
+            latest = str(max(versions))
+            matching = [version for version in versions if node_major is None or version.major == node_major]
+            if not matching:
+                raise ValueError(f"No stable Node {node_major} release found")
+            expected = str(max(matching))
+            info = fetch(f"https://registry.npmjs.org/node/{expected}")
+            if info["version"] != expected:
+                raise ValueError("The npm Node wrapper does not match the selected release")
+            result["engines"] = info.get("engines", {})
+            result["license"] = info.get("license")
+            if node_major is not None:
+                result["compatibility_exception"] = (
+                    f"Explicit --node-major={node_major}; confirm dependent tools support this line"
+                )
+                result["line_source"] = url
         else:
             url = f"https://registry.npmjs.org/{quoted_name}/latest"
             info = fetch(url)
@@ -130,23 +154,8 @@ def check_pin(pin, node_major=None, fetch=fetch_json):
                 raise ValueError("The npm latest tag is not a stable release")
             result["engines"] = info.get("engines", {})
             result["license"] = info.get("license")
-        expected = latest
-        if pin.ecosystem == "npm" and pin.name == "node" and node_major is not None:
-            index_url = "https://nodejs.org/dist/index.json"
-            versions = [
-                Version(entry["version"].removeprefix("v"))
-                for entry in fetch(index_url)
-                if re.fullmatch(rf"v{node_major}\.\d+\.\d+", entry["version"])
-            ]
-            if not versions:
-                raise ValueError(f"No stable Node {node_major} release found")
-            expected = str(max(versions))
-            # Ensure the selected official release is available through this npm wrapper.
-            fetch(f"https://registry.npmjs.org/node/{expected}")
-            result["compatibility_exception"] = (
-                f"Explicit --node-major={node_major}; confirm dependent tools support this line"
-            )
-            result["line_source"] = index_url
+        if pin.ecosystem != "npm" or pin.name != "node":
+            expected = latest
         result.update(latest=latest, expected=expected, source=url)
         result["status"] = "current" if Version(pin.version) == Version(expected) else "outdated"
         if result["status"] == "current" and expected != latest:

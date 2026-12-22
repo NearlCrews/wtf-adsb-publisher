@@ -5,7 +5,7 @@
   "license": "MIT",
   "description": "WTF ADS-B publishing and theme checks",
   "engines": {
-    "node": ">=24.8.0"
+    "node": ">=26.0.0"
   },
   "scripts": {
     "lint:js": "eslint themes/wtf-adsb/assets/js eslint.config.mjs tools/lint-assets.mjs tools/ghost-theme --max-warnings 0",
@@ -21,10 +21,10 @@
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "eslint": "10.17.0",
-    "globals": "17.13.0",
-    "html-validate": "11.17.0",
-    "prettier": "3.9.10",
-    "stylelint": "17.16.0",
-    "stylelint-config-standard": "40.0.0"
+    "globals": "17.15.1",
+    "html-validate": "11.30.0",
+    "prettier": "3.10.3",
+    "stylelint": "18.2.0",
+    "stylelint-config-standard": "41.1.0"
   }
 }

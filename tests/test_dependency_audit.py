@@ -72,6 +72,16 @@ class DependencyAuditTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "error")
 
+    def test_node_uses_stable_official_index_even_if_prereleases_exist(self):
+        def registry(url):
+            if "nodejs.org" in url:
+                return [{"version": "v27.0.0-alpha.1"}, {"version": "v26.15.1"}]
+            return {"version": "26.15.1"}
+
+        result = audit.check_pin(audit.Pin("npm", "node", "26.15.1", "package.json"), fetch=registry)
+        self.assertEqual(result["status"], "current")
+        self.assertEqual(result["latest"], "26.15.1")
+
 
 if __name__ == "__main__":
     unittest.main()

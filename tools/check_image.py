@@ -126,18 +126,18 @@ shipped = [str(path) for top in ('/app', '/opt/venv') for path in Path(top).rglo
 assert not shipped, shipped
 assert reference.reference_dir() is None and reference.dataset('identity') is None
 assert reference.dataset('limits') is not None
-assert platform.python_version() == '3.14.9'
+assert platform.python_version() == '3.15.3'
 assert os.getuid() == os.getgid() == 1000
 assert pwd.getpwuid(os.getuid()).pw_name == 'publisher'
 assert pwd.getpwuid(os.getuid()).pw_dir == os.environ['HOME'] == '/home/publisher'
 assert sys.executable == '/opt/venv/bin/python'
 assert importlib.metadata.version('jsonschema') == '4.26.0'
-assert importlib.metadata.version('packaging') == '26.3'
+assert importlib.metadata.version('packaging') == '26.4'
 assert importlib.util.find_spec('wtf_adsb_engine') is None
 assert importlib.util.find_spec('ruff') is None
-assert subprocess.check_output(['node', '--version'], text=True).strip() == 'v24.22.1'
-assert subprocess.check_output(['npm', '--version'], text=True).strip() == '12.2.0'
-for name, version in [('handlebars', '4.7.10'), ('playwright', '1.64.1')]:
+assert subprocess.check_output(['node', '--version'], text=True).strip() == 'v26.15.1'
+assert subprocess.check_output(['npm', '--version'], text=True).strip() == '12.2.3'
+for name, version in [('handlebars', '4.7.10'), ('playwright', '1.66.1')]:
     path = Path('/app/tools/ghost-theme/node_modules') / name / 'package.json'
     assert json.loads(path.read_text())['version'] == version
 assert not Path('/app/tools/ghost-theme/node_modules/gscan').exists()
