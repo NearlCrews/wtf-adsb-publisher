@@ -163,6 +163,17 @@ class PrivacyInventoryTests(unittest.TestCase):
             limited = privacy_inventory.inventory([path], ["abcdef"])
         self.assertEqual(limited["unresolved"][0]["reason"], "archive could not be fully inspected")
 
+    def test_bzip2_concatenation_and_trailing_data_are_not_silently_ignored(self):
+        path = self.root / "joined.bz2"
+        path.write_bytes(bz2.compress(b"private abc") + bz2.compress(b"def content"))
+        with patch.object(privacy_inventory, "CHUNK", 3):
+            result = privacy_inventory.inventory([path], ["abcdef"])
+        self.assertTrue(any(item["path"].endswith("!bzip2") for item in result["matches"]))
+        self.assertEqual(result["unresolved"], [])
+        path.write_bytes(bz2.compress(b"ordinary") + gzip.compress(b"private abcdef"))
+        result = privacy_inventory.inventory([path], ["abcdef"])
+        self.assertEqual(result["unresolved"][0]["reason"], "archive could not be fully inspected")
+
     def test_zstandard_is_unresolved_when_runtime_lacks_decoder(self):
         path = self.root / "saved.zst"
         path.write_bytes(b"\x28\xb5\x2f\xfdopaque")

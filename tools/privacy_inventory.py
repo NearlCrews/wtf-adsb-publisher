@@ -110,23 +110,31 @@ def _expanded(source, budget):
         raise
 
 
-def _expanded_xz(source, budget):
-    # LZMAFile does not expose its decoder memory limit. Decode concatenated
-    # streams explicitly so an archive cannot request an unbounded dictionary.
+def _expanded_bounded(source, budget, kind):
+    # Decode concatenated streams explicitly. LZMAFile does not expose its
+    # memory limit, and BZ2File can silently ignore trailing invalid data.
     copy = tempfile.TemporaryFile(mode="w+b", dir="/var/tmp")
     try:
-        decoder = lzma.LZMADecompressor(memlimit=MAX_DECODER_MEMORY)
+
+        def decoder_for_kind():
+            if kind == "xz":
+                return lzma.LZMADecompressor(memlimit=MAX_DECODER_MEMORY)
+            if kind == "bzip2":
+                return bz2.BZ2Decompressor()
+            raise ValueError("Unsupported bounded decoder")
+
+        decoder = decoder_for_kind()
         data = b""
         while True:
             if decoder.eof:
                 data = decoder.unused_data or source.read(CHUNK)
                 if not data:
                     break
-                decoder = lzma.LZMADecompressor(memlimit=MAX_DECODER_MEMORY)
+                decoder = decoder_for_kind()
             elif decoder.needs_input:
                 data = source.read(CHUNK)
                 if not data:
-                    raise EOFError("Incomplete XZ stream")
+                    raise EOFError("Incomplete compressed stream")
             else:
                 data = b""
             chunk = decoder.decompress(data, max_length=CHUNK)
@@ -181,8 +189,6 @@ def _archive_kind(name, stream):
 def _decompressor(kind, stream):
     if kind == "gzip":
         return gzip.GzipFile(fileobj=stream)
-    if kind == "bzip2":
-        return bz2.BZ2File(stream)
     if kind == "zstd" and zstd is not None:
         return zstd.ZstdFile(stream, options={zstd.DecompressionParameter.window_log_max: 28})
     raise ValueError("Unsupported compression")
@@ -203,8 +209,8 @@ def _scan(name, stream, patterns, report, budget, depth=0):
     stream.seek(0)
     try:
         if kind in {"gzip", "bzip2", "xz", "zstd"}:
-            if kind == "xz":
-                expanded = _expanded_xz(stream, budget)
+            if kind in {"xz", "bzip2"}:
+                expanded = _expanded_bounded(stream, budget, kind)
             else:
                 with _decompressor(kind, stream) as compressed:
                     expanded = _expanded(compressed, budget)
