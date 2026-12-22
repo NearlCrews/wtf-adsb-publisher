@@ -163,6 +163,29 @@ class PrivacyGhostAssessmentTests(unittest.TestCase):
                 self.assess()
             self.assertFalse(self.destination.exists())
 
+    def test_editor_documents_are_scanned_before_and_after_json_decoding(self):
+        terms = ['N7"AA', r"route\\private", "Café Pilot"]
+        revision = {
+            "id": "3" * 24,
+            "post_id": self.post["id"],
+            "lexical": json.dumps({"root": {"children": [{"text": terms[0]}, {"text": terms[2]}]}}),
+        }
+        post = {
+            **self.post,
+            "html": "current content",
+            "mobiledoc": json.dumps({"cards": [["text", {"content": terms[1]}]]}),
+            "post_revisions": [revision],
+        }
+        _, references, _, revision_references = assessment._assessment([], [post], [], terms, [])
+        self.assertEqual(references[0]["case_term_numbers"], [2])
+        self.assertEqual(revision_references[0]["case_term_numbers"], [1, 3])
+
+    def test_unparsed_editor_document_is_still_scanned(self):
+        term = 'N7"AA'
+        post = {**self.post, "html": "current content", "lexical": "not json: " + term}
+        _, references, _, _ = assessment._assessment([], [post], [], [term], [])
+        self.assertEqual(references[0]["case_term_numbers"], [1])
+
     def test_comparison_limit_refuses_without_creating_output(self):
         with (
             patch.object(assessment, "MAX_COMPARISONS", 1),

@@ -155,12 +155,30 @@ def _assessment(ownership, posts, pages, terms, identifiers):
     candidates, references, revision_references = [], [], []
 
     def hits(value):
-        raw = wire.canonical(value)
-        term_hits = sorted(index + 1 for index in privacy_inventory._matches(io.BytesIO(raw), case_patterns))
-        identifier_hit = any(
-            privacy_inventory._matches(io.BytesIO(raw), patterns) for patterns in identifier_patterns
-        )
-        return term_hits, identifier_hit
+        def representations():
+            yield wire.canonical(value)
+            # Ghost stores each editor document as a JSON string in the API
+            # response. Scan its raw and decoded forms so an escaped quote or
+            # backslash is not hidden by the outer JSON serialization.
+            for field in ("lexical", "mobiledoc"):
+                document = value.get(field)
+                if not isinstance(document, str):
+                    continue
+                yield document.encode("utf-8")
+                try:
+                    decoded = json.loads(document)
+                except json.JSONDecodeError:
+                    continue
+                yield wire.canonical(decoded)
+
+        term_hits, identifier_hit = set(), False
+        for raw in representations():
+            term_hits.update(privacy_inventory._matches(io.BytesIO(raw), case_patterns))
+            if not identifier_hit:
+                identifier_hit = any(
+                    privacy_inventory._matches(io.BytesIO(raw), patterns) for patterns in identifier_patterns
+                )
+        return sorted(index + 1 for index in term_hits), identifier_hit
 
     matched_claims = set()
     for collection, items in (("posts", posts), ("pages", pages)):

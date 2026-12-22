@@ -535,7 +535,8 @@ and must remain private. It is not permission to change or delete a post.
 The Ghost inventory compares both posts and pages across repeated reads, but
 it is not an atomic database snapshot and can become stale. Revalidate any
 action against current Ghost state. The assessment scans selected
-representations of case terms and identifiers in exported post and page data;
+representations of case terms and identifiers in exported post and page data,
+including raw and decoded Ghost editor documents;
 it does not cover every encoding, legacy or orphaned Ghost revisions, media, static releases,
 backups, provider caches, or external copies. A passing assessment does not
 prove erasure. Inventories are limited to 256 MiB and 50,000 items. The
