@@ -514,7 +514,9 @@ outside this bundle. This operation alone does not complete privacy erasure.
 inventory and the ownership hints in the coordinated publisher bundle. Keep
 the engine stopped, all publisher jobs drained, the publisher activation hold
 in place, and the source state unchanged from bundle creation. Export Ghost
-with `tools/export_ghost_inventory.py` as described below. Use the same case
+with `tools/export_ghost_inventory.py --include-revisions` as described below.
+The optional revision export is sensitive and can be substantially larger.
+Use the same case
 and producer files used to stage the bundle, and use a new private destination:
 
 ```sh
@@ -524,7 +526,8 @@ and producer files used to stage the bundle, and use a new private destination:
 The tool rechecks producer history, current and recognized historical ledger
 records, bundle checksums, and the source state. It reports posts and pages
 with case terms or identifiers, ownership candidates, and claims with no
-candidate. An exact post match requires the recorded Ghost ID, slug, and owner
+candidate. Matches in current content and API-visible saved revisions are
+reported separately. An exact post match requires the recorded Ghost ID, slug, and owner
 tag; conflicting claims prevent an exact match. An unmatched claim is not
 proof that a post was erased. The resulting `assessment.json` is **sensitive**
 and must remain private. It is not permission to change or delete a post.
@@ -533,11 +536,11 @@ The Ghost inventory compares both posts and pages across repeated reads, but
 it is not an atomic database snapshot and can become stale. Revalidate any
 action against current Ghost state. The assessment scans selected
 representations of case terms and identifiers in exported post and page data;
-it does not cover every encoding, Ghost revisions, media, static releases,
+it does not cover every encoding, legacy or orphaned Ghost revisions, media, static releases,
 backups, provider caches, or external copies. A passing assessment does not
 prove erasure. Inventories are limited to 256 MiB and 50,000 items. The
-assessment permits at most 1,000 scanned case identifiers, 5 million claim
-comparisons, and 100,000 candidates. This tool expects the default
+assessment permits at most 100,000 included revisions, 1,000 scanned case
+identifiers, 5 million claim comparisons, and 100,000 candidates. This tool expects the default
 `inbox.sqlite3` and `budget.sqlite3` state paths.
 
 ## Offline local feed retention
@@ -584,12 +587,17 @@ publication history when doing so.
 
 ## Inventory and dry runs
 
-Export a complete Ghost inventory through its private Admin API. This reads
-Ghost without modifying posts:
+Export the current Ghost posts and pages through its private Admin API. This
+reads Ghost without modifying posts:
 
 ```sh
 .venv/bin/python tools/export_ghost_inventory.py --config .private/autopilot/config.json --output .private/ghost-inventory.json
 ```
+
+For a privacy assessment, add `--include-revisions` to include the saved post
+and page revisions returned by the Admin API. The export checks the relation
+and repeated reads, with bounded response and collection sizes. This does not
+include older revision tables or revisions without a current post or page.
 
 Choose a new output path if an inventory already exists. Use the saved inventory
 for an offline publication comparison:

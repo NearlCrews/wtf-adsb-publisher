@@ -20,7 +20,7 @@ from wtf_adsb_publisher.ghost_client import GhostClient, GhostError
 SCHEMA_VERSION = 1
 
 
-def export(client, *, at=None):
+def export(client, *, at=None, include_revisions=False):
     """Posts and pages with the counts needed to check them; as_of follows the last read."""
 
     def state(items):
@@ -32,19 +32,37 @@ def export(client, *, at=None):
                 raise GhostError("Invalid Ghost inventory item")
             if item["id"] in indexed:
                 raise GhostError("Duplicate Ghost inventory item")
-            indexed[item["id"]] = item
+            if include_revisions:
+                revisions = item.get("post_revisions")
+                if (
+                    not isinstance(revisions, list)
+                    or any(
+                        not isinstance(revision, dict)
+                        or not isinstance(revision.get("id"), str)
+                        or not revision["id"]
+                        or revision.get("post_id") != item["id"]
+                        for revision in revisions
+                    )
+                    or len({revision["id"] for revision in revisions}) != len(revisions)
+                ):
+                    raise GhostError("Invalid Ghost revision inventory")
+                indexed[item["id"]] = {**item, "post_revisions": sorted(revisions, key=lambda r: r["id"])}
+            else:
+                indexed[item["id"]] = item
         return indexed
 
-    posts = client.inventory()
-    page_items = client.pages()
+    read_posts = client.inventory_with_revisions if include_revisions else client.inventory
+    read_pages = client.pages_with_revisions if include_revisions else client.pages
+    posts = read_posts()
+    page_items = read_pages()
     # Compare both collections in full, not just update tokens: pages and
     # related tag or author data can also change during an export.
-    if state(client.inventory()) != state(posts):
+    if state(read_posts()) != state(posts):
         raise GhostError("Ghost posts changed during the export")
-    if state(client.pages()) != state(page_items):
+    if state(read_pages()) != state(page_items):
         raise GhostError("Ghost pages changed during the export")
     slugs = Counter(item.get("slug") for item in [*posts, *page_items])
-    return {
+    result = {
         "schema_version": SCHEMA_VERSION,
         "as_of_utc": public.stamp(at),
         "complete": True,
@@ -59,6 +77,9 @@ def export(client, *, at=None):
             "duplicate_slugs": sorted(slug for slug, count in slugs.items() if slug and count > 1),
         },
     }
+    if include_revisions:
+        result["post_revisions_included"] = True
+    return result
 
 
 def main():
@@ -67,6 +88,9 @@ def main():
     )
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="New private file for the export")
+    parser.add_argument(
+        "--include-revisions", action="store_true", help="Include API-visible saved revisions"
+    )
     args = parser.parse_args()
     os.umask(0o077)
     if args.output.exists():
@@ -74,7 +98,7 @@ def main():
     try:
         config = public.load_config(args.config)
         client = GhostClient(config["ghost_origin"], Path(config["ghost_key_file"]).read_text())
-        result = export(client)
+        result = export(client, include_revisions=args.include_revisions)
         public.write_json_atomic(args.output, result, private=True)
         print(json.dumps({**result["counts"], "as_of_utc": result["as_of_utc"], "output": str(args.output)}))
     except (OSError, ValueError, KeyError, TypeError, GhostError) as error:

@@ -77,7 +77,7 @@ process.stdin.on('data', chunk => input += chunk);
 process.stdin.on('end', async () => {
   const {key, bundle} = JSON.parse(input);
   const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
-  const request = (method, path, body) => new Promise((resolve, reject) => {
+  const request = (method, path, body, resource='posts') => new Promise((resolve, reject) => {
     const iat = Math.floor(Date.now()/1000);
     const token = encode({alg:'HS256',typ:'JWT',kid:key.id}) + '.' + encode({iat,exp:iat+300,aud:'/admin/'});
     const signed = token + '.' + crypto.createHmac('sha256', Buffer.from(key.secret,'hex')).update(token).digest('base64url');
@@ -86,7 +86,7 @@ process.stdin.on('end', async () => {
       let text = ''; response.on('data',chunk=>text+=chunk);
       response.on('end',()=>{
         if(response.statusCode < 200 || response.statusCode >= 300) return reject(new Error('Offline Ghost API returned '+response.statusCode+': '+text.slice(0,1200)));
-        try { resolve(JSON.parse(text).posts[0]); } catch(error) { reject(error); }
+        try { resolve(JSON.parse(text)[resource][0]); } catch(error) { reject(error); }
       });
     });
     req.on('error',reject);
@@ -101,6 +101,15 @@ process.stdin.on('end', async () => {
     const released = await request('PUT',path,{posts:[{updated_at:current.updated_at,published_at:bundle.request.body.posts[0].published_at,status:'published'}]});
     const latest = await request('GET',path);
     const revised = await request('PUT',path+'?save_revision=true',{posts:[{updated_at:latest.updated_at,title:latest.title+' revised'}]});
+    const postHistory = await request('GET','/ghost/api/admin/posts/?limit=100&include=tags,authors,post_revisions&formats=html,lexical,mobiledoc&filter=id:'+draft.id);
+    const page = await request('POST','/ghost/api/admin/pages/',{pages:[{title:'Revision fixture',slug:'revision-fixture',status:'draft'}]},'pages');
+    await request('PUT','/ghost/api/admin/pages/'+page.id+'/?save_revision=true',{pages:[{updated_at:page.updated_at,title:'Revised fixture'}]},'pages');
+    const pageHistory = await request('GET','/ghost/api/admin/pages/?limit=100&include=tags,authors,post_revisions&formats=html,lexical,mobiledoc&filter=id:'+page.id,undefined,'pages');
+    for (const item of [postHistory,pageHistory]) {
+      if (!Array.isArray(item.post_revisions) || !item.post_revisions.some(revision => revision.id && revision.post_id === item.id)) {
+        throw new Error('The Ghost revision relation did not return a related saved revision');
+      }
+    }
     console.log(JSON.stringify({draft:selected(draft),released:selected(released),revised:selected(revised)}));
   } catch(error) { console.error(error.message); process.exitCode=1; }
 });

@@ -117,6 +117,23 @@ class GhostClientTests(unittest.TestCase):
             self.client(unreachable).inventory()
         self.assertIsNone(caught.exception.status)
 
+    def test_revision_inventory_requests_relations_and_bounds_response(self):
+        requested = []
+
+        def opener(request, timeout):
+            requested.append(parse_qs(urlsplit(request.full_url).query))
+            return io.BytesIO(
+                json.dumps({"posts": [], "meta": {"pagination": {"total": 0, "next": None}}}).encode()
+            )
+
+        self.assertEqual(self.client(opener).inventory_with_revisions(), [])
+        self.assertIn("post_revisions", requested[0]["include"][0])
+        with (
+            patch("wtf_adsb_publisher.ghost_client.REVISION_PAGE_LIMIT", 4),
+            self.assertRaisesRegex(GhostError, "exceeds"),
+        ):
+            self.client(opener).inventory_with_revisions()
+
 
 if __name__ == "__main__":
     unittest.main()

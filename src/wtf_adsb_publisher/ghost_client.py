@@ -21,6 +21,9 @@ class GhostError(RuntimeError):
 # What a Ghost write and its confirmation can raise: Ghost's refusal (GhostError, a
 # RuntimeError), a network failure, or a reply that does not confirm the change.
 GHOST_ERRORS = (RuntimeError, OSError, ValueError, KeyError)
+REVISION_PAGE_LIMIT = 16 * 1024**2
+REVISION_COLLECTION_LIMIT = 96 * 1024**2
+REVISION_ITEM_LIMIT = 50_000
 
 
 class NoRedirects(HTTPRedirectHandler):
@@ -50,7 +53,7 @@ class GhostClient:
             raise ValueError("Invalid Ghost integration key")
         self.opener = opener or build_opener(NoRedirects()).open
 
-    def request(self, path, *, method="GET", body=None):
+    def request(self, path, *, method="GET", body=None, max_bytes=None):
         if not path.startswith("/ghost/api/admin/") or ".." in path:
             raise ValueError("Invalid Ghost API path")
         now = int(time.time())
@@ -70,27 +73,39 @@ class GhostClient:
         )
         try:
             with self.opener(request, timeout=30) as response:
-                return json.load(response)
+                if max_bytes is None:
+                    return json.load(response)
+                raw = response.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raise GhostError("Ghost response exceeds the revision inventory limit")
+                return json.loads(raw)
         except HTTPError as error:
             error.close()
             raise GhostError(f"Ghost request failed (HTTP {error.code})", error.code) from None
         except (OSError, ValueError) as error:
             raise GhostError(f"Ghost request failed ({type(error).__name__})") from None
 
-    def _browse(self, resource, options):
+    def _browse(self, resource, options, *, revisions=False):
         """Every item of one Admin API collection, refusing a list that changes while paging."""
-        items, identifiers, page, total = [], set(), 1, None
+        items, identifiers, page, total, size = [], set(), 1, None, 0
         while page:
             result = self.request(
                 f"/ghost/api/admin/{resource}/?"
-                + urlencode({"page": page, "limit": 100, **options, "order": "id asc"})
+                + urlencode({"page": page, "limit": 100, **options, "order": "id asc"}),
+                **({"max_bytes": REVISION_PAGE_LIMIT} if revisions else {}),
             )
+            if revisions:
+                size += len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode())
+                if size > REVISION_COLLECTION_LIMIT:
+                    raise GhostError("Ghost revision inventory exceeds the collection limit")
             pagination = result["meta"]["pagination"]
             if total is not None and total != pagination["total"]:
                 raise GhostError("Ghost inventory changed during pagination")
             total = pagination["total"]
             if type(total) is not int or total < 0:
                 raise GhostError("Invalid Ghost inventory total")
+            if revisions and total > REVISION_ITEM_LIMIT:
+                raise GhostError("Ghost revision inventory exceeds the item limit")
             batch = result[resource]
             batch_ids = {item["id"] for item in batch}
             if identifiers & batch_ids or len(batch_ids) != len(batch) or len(items) + len(batch) > total:
@@ -114,6 +129,22 @@ class GhostClient:
     def pages(self):
         """Every page in every status, with its content and tags."""
         return self._browse("pages", {"formats": "html,lexical", "include": "tags,authors"})
+
+    def inventory_with_revisions(self):
+        """Posts and their API-visible revisions, with bounded responses."""
+        return self._browse(
+            "posts",
+            {"formats": "html,lexical,mobiledoc", "include": "tags,authors,post_revisions"},
+            revisions=True,
+        )
+
+    def pages_with_revisions(self):
+        """Pages and their API-visible revisions, with bounded responses."""
+        return self._browse(
+            "pages",
+            {"formats": "html,lexical,mobiledoc", "include": "tags,authors,post_revisions"},
+            revisions=True,
+        )
 
     def slugs_in_use(self):
         """Slugs of every post and page in any status; Ghost keeps them unique across both."""

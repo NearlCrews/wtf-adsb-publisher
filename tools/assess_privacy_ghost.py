@@ -2,7 +2,7 @@
 """Compare a held privacy bundle with a private Ghost inventory, without writes to Ghost.
 
 The resulting assessment contains sensitive identifiers and is not permission
-or a plan to mutate Ghost. It does not inventory revisions, media, or backups.
+or a plan to mutate Ghost. API-visible revisions can be assessed when included.
 """
 
 import argparse
@@ -40,6 +40,7 @@ MAX_INVENTORY_BYTES = 256 * 1024**2
 MAX_INVENTORY_ITEMS = 50_000
 MAX_COMPARISONS = 5_000_000
 MAX_CANDIDATES = 100_000
+MAX_REVISIONS = 100_000
 
 
 def _inventory(value):
@@ -56,7 +57,10 @@ def _inventory(value):
         raise StageError("Ghost inventory collections are invalid")
     if len(posts) + len(pages) > MAX_INVENTORY_ITEMS:
         raise StageError("Ghost inventory exceeds the item limit")
-    identifiers, slugs = set(), Counter()
+    revisions_included = value.get("post_revisions_included", False)
+    if type(revisions_included) is not bool:
+        raise StageError("Ghost revision coverage is invalid")
+    identifiers, revision_ids, slugs = set(), set(), Counter()
     counts = {}
     for name, items in (("posts", posts), ("pages", pages)):
         statuses = Counter()
@@ -78,6 +82,20 @@ def _inventory(value):
             ):
                 raise StageError("Ghost inventory tags are invalid")
             public_events._instant(item.get("updated_at"))
+            revisions = item.get("post_revisions")
+            if revisions is None and not revisions_included:
+                revisions = []
+            if not isinstance(revisions, list):
+                raise StageError("Ghost revision inventory is invalid")
+            for revision in revisions:
+                if not isinstance(revision, dict) or revision.get("post_id") != identifier:
+                    raise StageError("Ghost revision identity is invalid")
+                revision_id = public_events.ghost_post_id(revision.get("id"))
+                if revision_id in revision_ids:
+                    raise StageError("Ghost revision identity is invalid")
+                revision_ids.add(revision_id)
+                if len(revision_ids) > MAX_REVISIONS:
+                    raise StageError("Ghost revision inventory exceeds the item limit")
             slugs[slug] += 1
             statuses[status] += 1
         counts[name] = len(items)
@@ -97,7 +115,7 @@ def _inventory(value):
         or saved_counts != counts
     ):
         raise StageError("Ghost inventory counts do not match its content")
-    return posts, pages
+    return posts, pages, revisions_included
 
 
 def _case_ownership(state, ledger, old, selected, identity):
@@ -134,16 +152,21 @@ def _assessment(ownership, posts, pages, terms, identifiers):
     identifier_patterns = [
         privacy_inventory._patterns(values[offset : offset + 50]) for offset in range(0, len(values), 50)
     ]
-    candidates, references = [], []
+    candidates, references, revision_references = [], [], []
+
+    def hits(value):
+        raw = wire.canonical(value)
+        term_hits = sorted(index + 1 for index in privacy_inventory._matches(io.BytesIO(raw), case_patterns))
+        identifier_hit = any(
+            privacy_inventory._matches(io.BytesIO(raw), patterns) for patterns in identifier_patterns
+        )
+        return term_hits, identifier_hit
+
     matched_claims = set()
     for collection, items in (("posts", posts), ("pages", pages)):
         for item in items:
-            raw = wire.canonical(item)
-            term_hits = sorted(
-                index + 1 for index in privacy_inventory._matches(io.BytesIO(raw), case_patterns)
-            )
-            identifier_hit = any(
-                privacy_inventory._matches(io.BytesIO(raw), patterns) for patterns in identifier_patterns
+            term_hits, identifier_hit = hits(
+                {key: value for key, value in item.items() if key != "post_revisions"}
             )
             if term_hits or identifier_hit:
                 references.append(
@@ -155,6 +178,21 @@ def _assessment(ownership, posts, pages, terms, identifiers):
                         "case_identifier": identifier_hit,
                     }
                 )
+            for revision in item.get("post_revisions") or []:
+                term_hits, identifier_hit = hits(revision)
+                if term_hits or identifier_hit:
+                    revision_references.append(
+                        {
+                            "collection": collection,
+                            "post_id": item["id"],
+                            "slug": item["slug"],
+                            "revision_id": revision["id"],
+                            "case_term_numbers": term_hits,
+                            "case_identifier": identifier_hit,
+                        }
+                    )
+                    if len(revision_references) > MAX_CANDIDATES:
+                        raise StageError("Ghost assessment exceeds the revision reference limit")
             tags = {tag["name"] for tag in item["tags"]}
             for record in ownership:
                 for index, claim in enumerate(record["claims"]):
@@ -201,7 +239,7 @@ def _assessment(ownership, posts, pages, terms, identifiers):
         for index, _ in enumerate(record["claims"])
         if (record["record_id"], index) not in matched_claims
     ]
-    return candidates, references, unmatched
+    return candidates, references, unmatched, revision_references
 
 
 def assess(producer, staged_producer, state, hold, bundle, case, inventory, destination):
@@ -258,7 +296,7 @@ def assess(producer, staged_producer, state, hold, bundle, case, inventory, dest
         receipt = stage_privacy_publisher._read_json(receipt_file)
         hints = stage_privacy_publisher._read_json(ownership_file, stage_privacy_ledger.MAX_LEDGER_BYTES)
         exported = stage_privacy_publisher._read_json(inventory, MAX_INVENTORY_BYTES)
-        posts, pages = _inventory(exported)
+        posts, pages, revisions_included = _inventory(exported)
         original, original_digest = stage_privacy_ledger._read_ledger(ledger_file)
         if not isinstance(receipt, dict) or receipt.get("version") != 1 or receipt.get("held") is not True:
             raise StageError("Publisher bundle receipt is invalid")
@@ -293,7 +331,9 @@ def assess(producer, staged_producer, state, hold, bundle, case, inventory, dest
             identifiers.update(ids)
             identifiers.update(identity[0])
             identifiers.update(identity[1])
-            candidates, references, unmatched = _assessment(ownership, posts, pages, terms, identifiers)
+            candidates, references, unmatched, revision_references = _assessment(
+                ownership, posts, pages, terms, identifiers
+            )
             if any(
                 db.execute("PRAGMA data_version").fetchone()[0] != version
                 for db, version in zip((source, staged), versions, strict=True)
@@ -310,6 +350,8 @@ def assess(producer, staged_producer, state, hold, bundle, case, inventory, dest
             "ghost_inventory_sha256": stage_privacy_replacement._digest(inventory),
             "candidates": candidates,
             "references": references,
+            "post_revisions_included": revisions_included,
+            "revision_references": revision_references,
             "unmatched_claims": unmatched,
         }
         if cli.state_manifest(state) != source_manifest:
@@ -329,6 +371,7 @@ def assess(producer, staged_producer, state, hold, bundle, case, inventory, dest
         "held": True,
         "candidates": len(candidates),
         "references": len(references),
+        "revision_references": len(revision_references),
         "unmatched_claims": len(unmatched),
     }
 

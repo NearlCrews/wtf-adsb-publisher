@@ -73,7 +73,10 @@ class PrivacyGhostAssessmentTests(unittest.TestCase):
         source = self.fixture.state / "ledger.json"
         original = source.read_bytes()
         result = self.assess()
-        self.assertEqual(result, {"held": True, "candidates": 1, "references": 2, "unmatched_claims": 0})
+        self.assertEqual(
+            result,
+            {"held": True, "candidates": 1, "references": 2, "revision_references": 0, "unmatched_claims": 0},
+        )
         path = self.destination / "assessment.json"
         saved = json.loads(path.read_text())
         self.assertTrue(saved["sensitive"] and saved["held"])
@@ -94,13 +97,13 @@ class PrivacyGhostAssessmentTests(unittest.TestCase):
             }
         ]
         item = {**self.post, "id": "c" * 24, "slug": "first", "tags": []}
-        candidates, _, unmatched = assessment._assessment(ownership, [item], [], [MARKER], [])
+        candidates, _, unmatched, _ = assessment._assessment(ownership, [item], [], [MARKER], [])
         self.assertFalse(candidates[0]["exact_post_match"])
         self.assertEqual(unmatched, [{"record_id": "a", "claim": 2}])
 
     def test_page_cannot_be_an_exact_post_match(self):
         ownership = json.loads((self.fixture.destination / "ghost-ownership.json").read_text())["records"]
-        candidates, _, _ = assessment._assessment(ownership, [], [self.post], [MARKER], [])
+        candidates, _, _, _ = assessment._assessment(ownership, [], [self.post], [MARKER], [])
         self.assertFalse(candidates[0]["exact_post_match"])
 
     def test_conflicting_partial_record_claim_blocks_exact_match(self):
@@ -113,7 +116,7 @@ class PrivacyGhostAssessmentTests(unittest.TestCase):
                 "claims": [{"path": "/stories/other/", "ghost_id": self.post["id"], "released": True}],
             }
         )
-        candidates, _, _ = assessment._assessment(ownership, [self.post], [], [MARKER], [])
+        candidates, _, _, _ = assessment._assessment(ownership, [self.post], [], [MARKER], [])
         claimed = next(item for item in candidates if item["record_id"] == first["record_id"])
         self.assertFalse(claimed["exact_post_match"])
         self.assertTrue(claimed["conflicting_record_claims"])
@@ -126,6 +129,39 @@ class PrivacyGhostAssessmentTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.assess()
                 self.assertFalse(self.destination.exists())
+
+    def test_historical_match_is_separate_from_current_content(self):
+        value = json.loads(self.inventory.read_text())
+        value["post_revisions_included"] = True
+        value["posts"][0]["html"] = "current text"
+        value["posts"][0]["post_revisions"] = [
+            {"id": "3" * 24, "post_id": self.post["id"], "lexical": MARKER}
+        ]
+        value["pages"][0]["post_revisions"] = []
+        self.write_inventory(value)
+        result = self.assess()
+        saved = json.loads((self.destination / "assessment.json").read_text())
+        self.assertFalse(
+            next(item for item in saved["references"] if item["collection"] == "posts")["case_term_numbers"]
+        )
+        self.assertEqual(result["revision_references"], 1)
+        self.assertTrue(saved["post_revisions_included"])
+        self.assertEqual(saved["revision_references"][0]["revision_id"], "3" * 24)
+
+    def test_claimed_revision_coverage_requires_valid_related_revisions(self):
+        value = json.loads(self.inventory.read_text())
+        value["post_revisions_included"] = True
+        value["pages"][0]["post_revisions"] = []
+        for revisions in (
+            None,
+            [{"id": "3" * 24, "post_id": "4" * 24}],
+            [{"id": "3" * 24, "post_id": self.post["id"]}] * 2,
+        ):
+            value["posts"][0]["post_revisions"] = revisions
+            self.write_inventory(value)
+            with self.assertRaises(ValueError):
+                self.assess()
+            self.assertFalse(self.destination.exists())
 
     def test_comparison_limit_refuses_without_creating_output(self):
         with (

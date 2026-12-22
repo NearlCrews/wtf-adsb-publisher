@@ -101,7 +101,7 @@ and article history, follow [migration](docs/migration.md).
 ## Run without Docker
 
 The scheduled jobs can also run from a source checkout. You need
-[uv](https://docs.astral.sh/uv/getting-started/installation/), Node.js 24,
+[uv](https://docs.astral.sh/uv/getting-started/installation/), Node.js 26,
 `openssh-client`, and the fonts the image installs (`fonts-liberation` and
 `fonts-noto-color-emoji` on Debian or Ubuntu). Chromium also needs its system
 libraries: `playwright install-deps chromium` installs them, or install the

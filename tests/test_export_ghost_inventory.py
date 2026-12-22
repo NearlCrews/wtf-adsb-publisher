@@ -55,6 +55,29 @@ class GhostInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(GhostError, "Duplicate"):
             export(self.client(page_after=[self.page, self.page]))
 
+    def test_opt_in_revision_inventory_detects_historical_changes(self):
+        revision = {"id": "revision", "post_id": self.post["id"], "lexical": "old"}
+        post = {**self.post, "post_revisions": [revision]}
+        page = {**self.page, "post_revisions": []}
+        client = Mock(
+            inventory_with_revisions=Mock(return_value=[post]), pages_with_revisions=Mock(return_value=[page])
+        )
+        self.assertTrue(export(client, include_revisions=True)["post_revisions_included"])
+        client.inventory_with_revisions.side_effect = [
+            [post],
+            [{**post, "post_revisions": [{**revision, "lexical": "changed"}]}],
+        ]
+        with self.assertRaisesRegex(GhostError, "posts changed"):
+            export(client, include_revisions=True)
+
+    def test_opt_in_requires_revision_relation(self):
+        client = Mock(
+            inventory_with_revisions=Mock(return_value=[self.post]),
+            pages_with_revisions=Mock(return_value=[self.page]),
+        )
+        with self.assertRaisesRegex(GhostError, "revision inventory"):
+            export(client, include_revisions=True)
+
 
 if __name__ == "__main__":
     unittest.main()
