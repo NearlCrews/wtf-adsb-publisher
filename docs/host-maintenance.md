@@ -53,12 +53,13 @@ it must be updated only after those exact images pass deployment checks.
 A write-only rsync destination can compare a completed coordinated bundle
 without retrieving it. The rendered `scripts/wtf_adsb_verify_nas.py` performs
 a read-only checksum comparison of the local backup tree, Ghost and site
-archives, image archive, and receipt. It holds the maintenance lock while it
-checks the latest completed bundle, and fails if a newer bundle is incomplete
-or the latest bundle is over ten days old. It does not compare ownership,
-permissions, directory timestamps, hard-link relationships, or remote-only
-files. A successful comparison does not prove an independent restore or an S3
-upload.
+archives, image archive, and receipt. It also checks the modes expected after
+the mirror's owner-read/write and owner-directory-access adjustments. It holds
+the maintenance lock while it checks the latest completed bundle, and fails if
+a newer bundle is incomplete or the latest bundle is over ten days old. It does
+not compare ownership, directory timestamps, hard-link relationships, or
+remote-only files. A successful comparison does not prove an independent
+restore or an S3 upload.
 
 The optional weekly NAS synchronization runs after the host mirror and before
 the read-only verification. It selects the same latest completed bundle,

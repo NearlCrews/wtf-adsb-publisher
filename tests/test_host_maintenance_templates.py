@@ -55,6 +55,16 @@ class HostMaintenanceTemplatesTests(unittest.TestCase):
                 renderer.render({**SETTINGS, key: value}, self.root / key)
             self.assertFalse((self.root / key).exists())
 
+    def test_rendered_nas_verifier_suite(self):
+        destination = self.root / "rendered"
+        renderer.render({**SETTINGS, "host_root": str(destination)}, destination)
+        subprocess.run(
+            [sys.executable, str(destination / "tests/test_verify_nas_mirror.py")],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
     def test_unrecognized_or_malformed_tokens_do_not_render(self):
         templates = self.root / "templates"
         templates.mkdir()

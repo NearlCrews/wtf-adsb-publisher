@@ -104,7 +104,7 @@ def mirror_ssh(destination, key):
 
 
 def compare(root, destination, key):
-    """Compare files and directory presence without changing either copy."""
+    """Compare file contents, directory presence, and mirror modes without writing."""
     ssh = mirror_ssh(destination, key)
     validate_local_tree(root)
     result = subprocess.run(
@@ -114,6 +114,8 @@ def compare(root, destination, key):
             "--recursive",
             "--links",
             "--checksum",
+            "--perms",
+            "--chmod=Du+rwx,Fu+rw",
             "--relative",
             "--omit-dir-times",
             "--no-specials",
