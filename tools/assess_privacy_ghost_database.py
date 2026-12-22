@@ -293,7 +293,7 @@ def _scope(case, assessment, ownership):
         or not isinstance(hints["records"], list)
     ):
         raise StageError("Ghost ownership is invalid")
-    identifiers, sensitive_ids, owners, tags = set(event_ids), set(event_ids), {}, set()
+    identifiers, sensitive_ids, owners, tags, claims = set(event_ids), set(event_ids), {}, set(), {}
     missing_id, short_slug = False, False
     for record in hints["records"]:
         if not isinstance(record, dict) or set(record) != {"record_id", "owner_tag", "claims"}:
@@ -327,6 +327,7 @@ def _scope(case, assessment, ownership):
                 identifiers.add(ghost_id)
                 sensitive_ids.add(ghost_id)
                 owners.setdefault(ghost_id, set()).add(record_id)
+                claims.setdefault(ghost_id, []).append({"path": path, "owner_tag": record["owner_tag"]})
             else:
                 missing_id = True
             if len(identifiers) > MAX_IDENTIFIERS:
@@ -344,6 +345,7 @@ def _scope(case, assessment, ownership):
         "identifiers": sorted(identifiers),
         "sensitive_ids": sensitive_ids,
         "post_owners": owners,
+        "post_claims": claims,
         "owner_tags": tags,
         "missing_id": missing_id,
         "short_slug": short_slug,

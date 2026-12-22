@@ -150,6 +150,7 @@ def main():
             require(
                 removed
                 == {
+                    "posts": 0,
                     "post_actions": 1,
                     "post_revisions": 1,
                     "mobiledoc_revisions": 1,

@@ -578,21 +578,24 @@ parent:
 .venv/bin/python tools/assess_privacy_ghost_database.py cleanup --parent /private/database-assessments
 ```
 
-## Stage an offline Ghost database after post removal
+## Stage an offline Ghost database for privacy removal
 
 `tools/stage_privacy_ghost_database.py` can prepare a held SQL export from the
-same backup assessed above, once every selected post is absent from that
-backup. It requires a revision-inclusive Ghost assessment, unambiguous ownership
-IDs, and the matching database assessment:
+same backup assessed above. It requires a revision-inclusive Ghost assessment,
+unambiguous ownership IDs, and the matching database assessment:
 
 ```sh
 .venv/bin/python tools/stage_privacy_ghost_database.py --backup /private/backup/ghost.tar --case /private/case/case.json --assessment /private/assessments/case-001/assessment.json --ownership /private/bundles/case-001/ghost-ownership.json --database-assessment /private/database-assessments/case-001/assessment.json --destination /private/ghost-staging/case-001
 ```
 
-In an isolated restore, the tool refuses present posts, ambiguous claims,
-shared ownership tags, and unsupported database triggers or foreign keys. It
-removes matching post and tag activity records, orphaned post revisions, and
-unused case-owned tags. It then scans the database for selected identifiers and
+Without an inventory, selected posts must already be absent from the backup.
+To stage removal of a post that is still present, add `--inventory` with the
+same private revision-inclusive inventory used for the assessment. The isolated
+database post, ownership tag, authors, metadata, and saved revisions must match
+the assessed inventory. Ambiguous claims, shared ownership tags, unsupported
+post associations, triggers, or foreign keys cause a refusal. The tool removes
+verified posts and their supported links, matching post and tag activity
+records, post revisions, and unused case-owned tags. It scans for selected identifiers and
 terms, exports a private SQL dump, and restores that dump again in isolation.
 The output contains only a guarded `ghost.sql.gz` and a **sensitive** held
 receipt. The SQL begins with a refusal statement to prevent ordinary direct

@@ -95,16 +95,110 @@ class GhostDatabaseStagingTests(unittest.TestCase):
             self.destination,
         )
 
+    def test_present_post_matches_inventory_and_rejects_changes(self):
+        owner = autopilot.owner_tag(self.record)
+        expected = {field: None for field in (*stage.POST_FIELDS, *stage.META_FIELDS)}
+        expected.update(
+            id=self.post,
+            slug="fixture-case",
+            status="draft",
+            featured=False,
+            updated_at="2026-12-22T12:00:00.000Z",
+            tags=[{"id": self.tag, "name": owner}],
+            authors=[{"id": "c" * 24}],
+            post_revisions=[],
+        )
+        post_row = [
+            "post" if field == "type" else "0" if field == "featured" else expected[field]
+            for field in stage.POST_FIELDS
+        ]
+        rows = [
+            [[self.post]],
+            [post_row],
+            [[self.post, self.tag, owner]],
+            [[self.post, "c" * 24]],
+            [],
+            [],
+        ]
+        scope = {
+            **self.scope,
+            "assessment": {
+                "candidates": [
+                    {
+                        "post_id": self.post,
+                        "exact_post_match": True,
+                        "slug": expected["slug"],
+                        "status": expected["status"],
+                        "updated_at": expected["updated_at"],
+                    }
+                ]
+            },
+        }
+        with patch.object(stage, "_rows", side_effect=rows):
+            self.assertEqual(stage._verify_present("isolated", scope, {self.post: expected}), {self.post})
+        for field, value in (
+            ("slug", "changed"),
+            ("title", "changed"),
+            ("updated_at", "2026-12-23T12:00:00Z"),
+        ):
+            changed = {**expected, field: value}
+            with self.subTest(field=field), patch.object(stage, "_rows", side_effect=rows):
+                with self.assertRaises(ValueError):
+                    stage._verify_present("isolated", scope, {self.post: changed})
+        with patch.object(stage, "_rows", return_value=[[self.post]]):
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                stage._verify_present("isolated", scope, None)
+
+    def test_present_post_with_unsupported_associations_is_refused(self):
+        columns = [(table, "post_id") for table in ("posts_tags", "posts_authors", "posts_meta")]
+        with (
+            patch.object(stage, "_rows", return_value=[["ghost", "comments", "post_id", "id"]]),
+            patch.object(stage, "_numbers", side_effect=[[0], [1]]),
+            patch.object(stage.database, "_columns", return_value=columns),
+            self.assertRaisesRegex(ValueError, "unsupported associated"),
+        ):
+            stage._post_links("isolated", {self.post})
+        with (
+            patch.object(stage, "_rows", return_value=[["ghost", "comments", "post_id", "id"]]),
+            patch.object(stage, "_numbers", return_value=[1]),
+            self.assertRaisesRegex(ValueError, "ambiguous"),
+        ):
+            stage._post_links("isolated", {self.post})
+
+    def test_present_post_removes_its_exact_links(self):
+        with (
+            patch.object(stage, "_verify_present", return_value={self.post}),
+            patch.object(stage, "_post_links", return_value={"posts_tags", "posts_authors", "posts_meta"}),
+            patch.object(stage, "_tag_ids", return_value={self.tag}),
+            patch.object(stage, "_numbers", side_effect=[[0] * 5, [1, 1, 1, 1, 2, 1, 0, 1, 1]]) as query,
+            patch.object(stage.database, "_scan", return_value={"matches": []}),
+        ):
+            removed, tags = stage._remove("isolated", self.scope, {self.post: {}})
+        self.assertEqual(removed["posts"], 1)
+        self.assertEqual(tags, {self.tag})
+        sql = query.call_args_list[1].args[1]
+        self.assertIn("DELETE FROM `posts_tags`", sql)
+        self.assertIn("DELETE FROM posts WHERE BINARY id", sql)
+        self.assertNotIn(self.post, sql)
+
     def test_removes_only_exact_post_and_unused_tag_records(self):
         with (
+            patch.object(stage, "_verify_present", return_value=set()),
             patch.object(stage, "_tag_ids", return_value={self.tag}),
-            patch.object(stage, "_numbers", side_effect=[[0, 0, 0, 0, 0], [2, 1, 3, 1, 1]]) as query,
+            patch.object(stage, "_numbers", side_effect=[[0, 0, 0, 0, 0], [0, 2, 1, 3, 1, 1]]) as query,
             patch.object(stage.database, "_scan", return_value={"matches": []}) as scan,
         ):
             removed, tags = stage._remove("isolated", self.scope)
         self.assertEqual(
             removed,
-            {"post_actions": 2, "post_revisions": 1, "mobiledoc_revisions": 3, "tag_actions": 1, "tags": 1},
+            {
+                "posts": 0,
+                "post_actions": 2,
+                "post_revisions": 1,
+                "mobiledoc_revisions": 3,
+                "tag_actions": 1,
+                "tags": 1,
+            },
         )
         self.assertEqual(tags, {self.tag})
         sql = query.call_args_list[1].args[1]
@@ -120,6 +214,7 @@ class GhostDatabaseStagingTests(unittest.TestCase):
             counts[index] = 1
             with (
                 self.subTest(check=index),
+                patch.object(stage, "_verify_present", return_value=set()),
                 patch.object(stage, "_tag_ids", return_value={self.tag}),
                 patch.object(stage, "_numbers", return_value=counts) as query,
                 self.assertRaisesRegex(ValueError, "remain"),
@@ -144,8 +239,9 @@ class GhostDatabaseStagingTests(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 stage._remove("isolated", changed)
         with (
+            patch.object(stage, "_verify_present", return_value=set()),
             patch.object(stage, "_tag_ids", return_value=set()),
-            patch.object(stage, "_numbers", side_effect=[[0] * 5, [1, 0, 0, 0, 0]]),
+            patch.object(stage, "_numbers", side_effect=[[0] * 5, [0, 1, 0, 0, 0, 0]]),
             patch.object(stage.database, "_scan", return_value={"matches": [{"table": "actions"}]}),
             self.assertRaisesRegex(ValueError, "still contains"),
         ):
