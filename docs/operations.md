@@ -359,6 +359,68 @@ releases, backups, and external copies still require coordinated handling. The
 original producer and old feed still contain the evidence. This is not a
 complete privacy erasure procedure.
 
+## Stage a journal and identities for privacy removal
+
+`tools/stage_privacy_journal.py` makes separately held copies of a stopped
+engine's native journal and collection identity sidecar. It requires the
+original producer, its held producer copy, and the same case file used for
+producer staging. It verifies the held producer against the original and
+traces selected event IDs through collection identities, encounter aliases,
+and supersessions, and requires each selected event to trace to an active
+matching journal finding. It refuses a selection that reaches another exported
+event, an unselected address, an unknown finding, or an ambiguous replacement.
+It does not infer consent to remove another aircraft's records.
+
+Create a second mode-0600 JSON file in a private directory to explicitly scope
+the removal to **all history** for the listed exact receiver addresses. Use
+lowercase six-digit hexadecimal addresses; a leading `~` identifies the
+distinct non-ICAO form. This synthetic example is not a live privacy case:
+
+```json
+{"scope":"all_history_for_addresses","addresses":["abcdef"]}
+```
+
+Fence publishing, stop the engine and every other journal writer, and stage the
+producer first. Supply the configured pipeline and collection detector
+instance names. The journal and identity databases must be inside the original
+producer state directory; each source and its parent must be private and owned
+by the operator. Use a new private destination outside all input directories:
+
+```sh
+.venv/bin/python tools/stage_privacy_journal.py --producer /private/engine-state/engine.sqlite3 --staged-producer /private/producer-staging/engine.sqlite3 --journal /private/engine-state/plugins/native/receiver/journal.sqlite3 --identity /private/engine-state/plugins/native/wtf_adsb-collection/identities.sqlite3 --pipeline native --detector wtf_adsb-collection --case /private/case/case.json --scope /private/case/scope.json --destination /private/journal-staging
+```
+
+Under the engine lock, the tool validates supported schemas and SQLite
+integrity, checks for changes to source databases, and stages compacted copies.
+It removes selected address rows and linked local event records, removes the
+connected identity records, and drops the rebuildable baseline caches. Shared
+coverage and provider cost accounting are retained. Unknown tables, changed
+inputs, unsupported relationships, residual case terms or addresses, and
+unresolved scans cause refusal. Each database is limited to 16 GiB; the
+destination filesystem needs three times the combined journal and identity
+size plus 1 GiB of free space. Additional row and relationship limits bound
+the identity reconciliation; a larger case needs separate investigation.
+
+The output directory contains `journal.sqlite3`, `identities.sqlite3`, and a
+private receipt with checksums binding those copies to the held producer.
+The checksums detect accidental changes and do not authenticate their source.
+Both databases contain a `privacy_staging` hold table. A compatible current
+engine refuses to collect from or project these copies; older versions do not.
+Do not remove the holds or install the copies in live state. Linux
+`renameat2` is required to publish the destination without replacement. An
+interruption can leave a private `.privacy-journal-*` directory, and temporary
+files, SQLite journals, swap, and filesystem blocks may retain data.
+
+This is a staging aid, not a complete erasure. The scan covers selected byte
+representations, and unrelated saved aggregates or norms can still reflect a
+removed subject. Retained provider request and cache records can also contain
+opaque keys derived from identifying queries, even when no literal term is
+found. The original databases, input recordings, producer feed, other consumers,
+publisher ledger, Ghost, static releases, backups, and external copies require
+coordinated handling and independent verification.
+Exclusions on built-in inputs do not cover third-party inputs or receiver-side
+copies.
+
 ## Offline local feed retention
 
 `tools/compact_local_feed.py` is an operator-run coordinator for an engine and
