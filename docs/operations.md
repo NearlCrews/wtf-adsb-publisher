@@ -468,6 +468,46 @@ interruption can leave a private
 `.privacy-ledger-*` directory, and temporary files, swap, and filesystem blocks
 may retain case data. This is not complete privacy erasure.
 
+## Stage a coordinated publisher recovery bundle
+
+`tools/stage_privacy_publisher.py` combines the held producer, held inbox, and
+held ledger for the same case with a private copy of publisher state. Fence and
+drain every publisher job, stop the engine, and retain the publisher's
+`activation.hold` throughout the operation. Stage the producer, inbox, and
+ledger first, using the same case file for each step. The inputs and output
+must be private and owned by the operator. Use an empty private output parent
+outside the input state directories:
+
+```sh
+.venv/bin/python tools/stage_privacy_publisher.py --producer /private/engine-state/engine.sqlite3 --staged-producer /private/producer-staging/engine.sqlite3 --staged-inbox /private/inbox-staging/inbox.sqlite3 --held-ledger /private/ledger-staging --source-state /private/publisher-state --publisher-hold /private/control/activation.hold --case /private/case/case.json --destination /private/bundles/case-001
+```
+
+The tool checks the source locks and hold, verifies the earlier stages, and
+refuses mismatched state. It reconstructs a held feed and inbox, stages the
+current and recognized historical ledgers, removes matching known writer and
+weekly records and receipts from the copy, and discards the old snapshot. It
+preserves unrelated state and spending reservations, including committed
+SQLite WAL entries. The copied budget is paused and marked as held. Current
+budget readers refuse that marker; older versions may not. The original state
+is unchanged apart from lock and SQLite shared-memory activity.
+
+The result contains `feed/`, `state/`, `receipt.json`, and a separate sensitive
+`ghost-ownership.json`. The ownership file retains case identifiers and is
+only a set of ledger-derived hints, not a current Ghost inventory. Include it
+in eventual cleanup. The receipt records input and output checksums and counts;
+checksums detect accidental changes but do not authenticate their source.
+The held bundle must not be activated or unpaused. A later coordinated recovery
+must rebuild the snapshot and reconcile every publication target first.
+
+The state tree is limited to 100,000 entries and 32 GiB. The identifier scan
+is limited to 1,000 identifiers, and the destination filesystem needs three
+times the source state size plus the staged producer size and 1 GiB. Scans
+include supported compressed content and fail closed on unresolved content,
+unknown schema, or remaining case references. They cannot establish that all
+encodings or derived references have been found. Existing Ghost posts, website
+releases, other consumers, backups, provider caches, and external copies remain
+outside this bundle. This operation alone does not complete privacy erasure.
+
 ## Offline local feed retention
 
 `tools/compact_local_feed.py` is an operator-run coordinator for an engine and

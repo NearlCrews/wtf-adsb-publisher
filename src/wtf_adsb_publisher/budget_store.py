@@ -34,6 +34,11 @@ def connect(path, *, create=False):
             raise ValueError("The AI store must be a publisher database, not a receiver journal")
         if not create and not {"meta", "ai_runs"} <= tables:
             raise ValueError("The publisher budget store must be initialized or migrated before use")
+        if (
+            "meta" in tables
+            and database.execute("SELECT 1 FROM meta WHERE key='privacy_budget_staging'").fetchone()
+        ):
+            raise ValueError("A staged privacy budget cannot be used before coordinated recovery")
         database.execute("PRAGMA journal_mode=WAL")
         database.execute("PRAGMA temp_store=MEMORY")
         if create:
