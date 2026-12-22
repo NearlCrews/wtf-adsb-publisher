@@ -209,8 +209,9 @@ term numbers, without copying matching file contents. Paths can themselves
 contain identifying terms. It recognizes common archive formats by filename or
 file signature. Archive contents appear under `!`-separated display paths,
 which are not separate filesystem paths. Literal `!` characters in names are
-flagged as ambiguous. The report also flags unreadable files, links, unsupported
-archive formats, and archive limits for investigation.
+flagged as ambiguous. The report also flags unreadable files and directories,
+links, duplicate archive member names, special or inconsistent archive entries,
+unsupported archive formats, and archive limits for investigation.
 Scanning is limited to supplied roots and selected UTF-8 or UTF-16 forms. It
 also looks for common JSON, HTML, URL-escaped, and Unicode-normalized forms,
 but can miss other encoded, transformed, encrypted, remote, cached, or unlisted

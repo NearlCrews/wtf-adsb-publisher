@@ -230,10 +230,16 @@ def _scan(name, stream, patterns, report, budget, depth=0):
                 _scan(child, inner, patterns, report, budget, depth + 1)
         elif kind == "tar":
             with tarfile.open(fileobj=stream, mode="r:") as archive:
+                names = set()
                 for index, member in enumerate(archive):
                     if index >= MAX_ARCHIVE_ENTRIES:
                         raise ValueError("Archive entry limit reached")
                     child = name + "!" + member.name
+                    if member.name in names:
+                        report["unresolved"].append(
+                            {"path": child, "reason": "duplicate archive member name"}
+                        )
+                    names.add(member.name)
                     if "!" in member.name:
                         report["unresolved"].append(
                             {"path": child, "reason": "ambiguous archive member name"}
@@ -248,10 +254,16 @@ def _scan(name, stream, patterns, report, budget, depth=0):
                         )
         else:
             with zipfile.ZipFile(stream) as archive:
+                names = set()
                 for index, member in enumerate(archive.infolist()):
                     if index >= MAX_ARCHIVE_ENTRIES:
                         raise ValueError("Archive entry limit reached")
                     child = name + "!" + member.filename
+                    if member.filename in names:
+                        report["unresolved"].append(
+                            {"path": child, "reason": "duplicate archive member name"}
+                        )
+                    names.add(member.filename)
                     if "!" in member.filename:
                         report["unresolved"].append(
                             {"path": child, "reason": "ambiguous archive member name"}
@@ -260,11 +272,43 @@ def _scan(name, stream, patterns, report, budget, depth=0):
                     mode = (member.external_attr >> 16) & 0o170000
                     if mode == stat.S_IFLNK:
                         report["unresolved"].append({"path": child, "reason": "archive link"})
-                    elif not member.is_dir():
+                    elif mode not in (0, stat.S_IFREG, stat.S_IFDIR):
+                        report["unresolved"].append({"path": child, "reason": "archive special entry"})
+                    elif (mode == stat.S_IFDIR) != member.is_dir() and mode != 0:
+                        report["unresolved"].append(
+                            {"path": child, "reason": "inconsistent archive directory"}
+                        )
+                    if member.is_dir() and member.file_size:
+                        report["unresolved"].append(
+                            {"path": child, "reason": "archive directory contains data"}
+                        )
+                    if not member.is_dir() or member.file_size:
                         with archive.open(member) as source, _expanded(source, budget) as inner:
                             _scan(child, inner, patterns, report, budget, depth + 1)
     except ARCHIVE_ERRORS:
         report["unresolved"].append({"path": name, "reason": "archive could not be fully inspected"})
+
+
+def _walk(root, report):
+    """Yield entries without following links, reporting unreadable directories."""
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        try:
+            info = path.lstat()
+        except OSError:
+            report["unresolved"].append({"path": str(path), "reason": "entry could not be inspected"})
+            continue
+        yield path
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        try:
+            with os.scandir(path) as entries:
+                children = sorted((Path(entry.path) for entry in entries), reverse=True)
+        except OSError:
+            report["unresolved"].append({"path": str(path), "reason": "directory could not be read"})
+            continue
+        pending.extend(children)
 
 
 def inventory(roots, terms):
@@ -279,8 +323,7 @@ def inventory(roots, terms):
         if any(path.is_symlink() for path in (root, *root.parents)) or not root.exists():
             report["unresolved"].append({"path": str(root), "reason": "missing root or symbolic link"})
             continue
-        paths = [root, *sorted(root.rglob("*"))] if root.is_dir() else [root]
-        for path in paths:
+        for path in _walk(root, report):
             name = str(path)
             if "!" in name:
                 report["unresolved"].append({"path": name, "reason": "ambiguous filesystem path"})

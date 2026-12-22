@@ -5,13 +5,16 @@ import gzip
 import io
 import json
 import lzma
+import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unicodedata
 import unittest
+import warnings
 import zipfile
 from contextlib import closing
 from pathlib import Path
@@ -54,6 +57,52 @@ class PrivacyInventoryTests(unittest.TestCase):
         names = {Path(item["path"]).name for item in result["matches"]}
         self.assertEqual(names, {"one.txt", "two.bin", "evidence.sqlite3"})
         self.assertEqual(result["unresolved"], [])
+
+    def test_unreadable_directory_is_not_silently_skipped(self):
+        hidden = self.root / "unreadable"
+        hidden.mkdir()
+        (hidden / "evidence.txt").write_text("private abcdef")
+        (self.root / "visible.txt").write_text("public abcdef")
+        real_scandir = os.scandir
+
+        def scandir(path):
+            if Path(path) == hidden:
+                raise PermissionError("access denied")
+            return real_scandir(path)
+
+        with patch.object(privacy_inventory.os, "scandir", side_effect=scandir):
+            result = privacy_inventory.inventory([self.root], ["abcdef"])
+        self.assertEqual([item["path"] for item in result["matches"]], [str(self.root / "visible.txt")])
+        self.assertEqual(
+            result["unresolved"], [{"path": str(hidden), "reason": "directory could not be read"}]
+        )
+
+    def test_duplicate_archive_members_and_zip_special_entries_are_unresolved(self):
+        tar(self.root / "duplicate.tar", [("same.txt", b"unrelated"), ("same.txt", b"private abcdef")])
+        special = zipfile.ZipInfo("pipe")
+        special.create_system = 3
+        special.external_attr = (stat.S_IFIFO | 0o600) << 16
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(self.root / "duplicate.zip", "w") as archive:
+                archive.writestr("same.txt", "unrelated")
+                archive.writestr("same.txt", "private abcdef")
+                archive.writestr(special, b"")
+        result = privacy_inventory.inventory([self.root], ["abcdef"])
+        paths = {item["path"] for item in result["matches"]}
+        self.assertIn(str(self.root / "duplicate.tar") + "!same.txt", paths)
+        self.assertIn(str(self.root / "duplicate.zip") + "!same.txt", paths)
+        reasons = [item["reason"] for item in result["unresolved"]]
+        self.assertEqual(reasons.count("duplicate archive member name"), 2)
+        self.assertEqual(reasons.count("archive special entry"), 1)
+
+    def test_zip_directory_with_compressed_content_is_scanned_and_unresolved(self):
+        path = self.root / "directory.zip"
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("unexpected/", "private abcdef")
+        result = privacy_inventory.inventory([path], ["abcdef"])
+        self.assertEqual([item["path"] for item in result["matches"]], [str(path) + "!unexpected/"])
+        self.assertIn("archive directory contains data", [item["reason"] for item in result["unresolved"]])
 
     def test_finds_escaped_and_normalized_terms_in_files_and_nested_archives(self):
         term = "Müller & Sons"
