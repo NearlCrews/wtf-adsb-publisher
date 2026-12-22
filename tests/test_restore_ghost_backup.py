@@ -92,6 +92,28 @@ class GhostRestoreTests(unittest.TestCase):
         command.assert_not_called()
         self.assertTrue(self.marker.exists())
 
+    def test_inspection_runs_inside_the_restore_and_cleanup_runs_on_failure(self):
+        path = ghost_archive(self.root)
+
+        def command(args, **_kwargs):
+            return b"98\n2\n" if "SELECT COUNT" in args[-1] else b""
+
+        def inspect(mysql, ghost):
+            self.assertTrue(self.marker.exists())
+            self.assertTrue(mysql.startswith("wtf-adsb-restore-") and mysql.endswith("-mysql"))
+            self.assertTrue(ghost.startswith("wtf-adsb-restore-") and ghost.endswith("-ghost"))
+            raise ValueError("fixture inspection failed")
+
+        with (
+            patch.object(restore, "_command", side_effect=command),
+            patch.object(restore, "_wait"),
+            patch.object(restore, "_import_sql"),
+            self.assertRaisesRegex(ValueError, "fixture inspection failed"),
+        ):
+            restore.restore(path, self.marker, self.backup_root, allowed_root=self.root, inspect=inspect)
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(list(self.backup_root.iterdir()))
+
     def test_cleanup_failure_preserves_marker_and_workspace(self):
         value = restore._token_marker(self.marker, self.backup_root)
         work = Path(value["workdir"])

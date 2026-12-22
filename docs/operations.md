@@ -544,6 +544,40 @@ assessment permits at most 100,000 included revisions, 1,000 scanned case
 identifiers, 5 million claim comparisons, and 100,000 candidates. This tool expects the default
 `inbox.sqlite3` and `budget.sqlite3` state paths.
 
+## Assess a restored Ghost database for a privacy case
+
+The Ghost Admin API does not expose every retained database record. In the
+pinned Ghost version, deleting a post also removes its attached revision rows,
+but activity records can retain its ID and title. Assess a trusted private
+Ghost backup and the case-bound Ghost assessment before planning any removal:
+
+```sh
+.venv/bin/python tools/assess_privacy_ghost_database.py assess --backup /private/backup/ghost.tar --case /private/case/case.json --assessment /private/assessments/case-001/assessment.json --ownership /private/bundles/case-001/ghost-ownership.json --destination /private/database-assessments/case-001
+```
+
+The tool restores the backup into a temporary internal-only Docker network,
+stops the restored Ghost process, disables the cloned database event scheduler,
+and scans its base-table text and binary columns for selected case terms,
+event IDs, and ownership identifiers, including IDs of posts already deleted
+from Ghost. The report identifies matching tables and
+columns without including matching values. Its SHA-256 fingerprints identify
+the exact matching cell bytes and can help locate rows in a separately restored
+database; a fingerprint is not a unique row ID. It and the backup are **sensitive**.
+The source backup and the live site are unchanged. A backup can be stale, and
+the scan does not cover every encoding, non-text database representation,
+media, static releases, other backups, provider caches, or external copies.
+No match is not proof of erasure. The scan refuses unsupported schemas, values
+over 8 MiB, excessive output or comparisons, and changed inputs.
+
+The temporary database and content copy are removed after the assessment. If
+the process is forcibly killed, first verify it is no longer running and then
+clean up its labeled resources and private workspace using the same destination
+parent:
+
+```sh
+.venv/bin/python tools/assess_privacy_ghost_database.py cleanup --parent /private/database-assessments
+```
+
 ## Offline local feed retention
 
 `tools/compact_local_feed.py` is an operator-run coordinator for an engine and

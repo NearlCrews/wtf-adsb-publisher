@@ -188,7 +188,7 @@ def _import_sql(archive_path, container):
             raise
 
 
-def restore(archive_path, marker, backup_root, *, allowed_root):
+def restore(archive_path, marker, backup_root, *, allowed_root, inspect=None):
     """Import the database and content, then start Ghost without external networking."""
     archive_path, backup_root = Path(archive_path), Path(backup_root)
     if (
@@ -278,8 +278,11 @@ def restore(archive_path, marker, backup_root, *, allowed_root):
         _wait(
             ["docker", "exec", ghost, "node", "-e", probe], "Restored Ghost did not become ready", timeout=300
         )
+        result = {"tables": int(values[0]), "published_posts": int(values[1])}
+        if inspect is not None:
+            result["inspection"] = inspect(mysql, ghost)
         if website_backup.digest(archive_path) != original:
             raise ValueError("Ghost archive changed during restore")
-        return {"tables": int(values[0]), "published_posts": int(values[1])}
+        return result
     finally:
         cleanup(marker, allowed_root)
