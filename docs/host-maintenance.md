@@ -48,6 +48,36 @@ the live engine and publisher images support retained feed suffixes and have
 been verified. The retention image pin is an operator-controlled private file;
 it must be updated only after those exact images pass deployment checks.
 
+## Optional ultrafeeder shutdown wrapper
+
+For a receiver image whose `telegraf` s6 service uses
+`/etc/s6-overlay/scripts/telegraf`, the rendered
+`scripts/ultrafeeder-telegraf-run` forwards shutdown to Telegraf while retaining
+the image's original service script. Review the image and mount the wrapper
+read-only at `/etc/s6-overlay/s6-rc.d/telegraf/run` in the `ultrafeeder`
+service. Set a suitable Compose `stop_grace_period`, then verify both receiver
+health and the Telegraf metrics endpoint after recreating the container.
+The [example override](../deploy/host/ultrafeeder-compose.override.example.yaml)
+shows the mount and grace period for a wrapper installed under `host_root`.
+
+The rendered `scripts/check-ultrafeeder-image` accepts one immutable image ID
+and runs `tests/test_ultrafeeder_shutdown.py` against that image without network
+or radio devices. It checks the image's original service entry point, startup
+and pipeline shutdown, the real Telegraf process under s6, and full-container
+shutdown. Wire this check into the host's image updater before it applies a
+changed receiver image. The updater must recheck the selected image after the
+test and verify the running image or platform manifest afterward, with rollback
+on mismatch. A [reference updater patch](../deploy/host/ultrafeeder-updater.patch)
+shows this integration for the host updater used with these templates; review
+and adapt it to the actual updater. The rendered
+`tests/test_ultrafeeder_preflight.py` exercises the updater against fake Docker
+responses, including preflight failure, image changes, and rollback. Rendering
+does not alter the updater or Compose configuration.
+
+The [reference health-inspection patch](../deploy/host/compose-updater-health.patch)
+also fixes inspection of containers without health checks in the earlier host
+updater. It precedes the receiver preflight patch when applied to that version.
+
 The local bundle tools and their boundaries are described in
 [operations](operations.md#offline-local-state-bundle). These templates do not
 make backups off-host, discover every possible consumer, or perform privacy

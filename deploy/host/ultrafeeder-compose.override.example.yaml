@@ -1,0 +1,5 @@
+services:
+  ultrafeeder:
+    stop_grace_period: 2m
+    volumes:
+      - ./scripts/ultrafeeder-telegraf-run:/etc/s6-overlay/s6-rc.d/telegraf/run:ro

@@ -1,0 +1,32 @@
+#!/usr/bin/bash
+# Keep the upstream Telegraf service, but forward shutdown to its child process.
+
+child=
+stopping=0
+
+shutdown() {
+    stopping=1
+    [[ -n "$child" ]] || return
+    trap '' TERM INT HUP QUIT
+    kill -TERM "$child" 2>/dev/null || true
+    # The upstream shell may still be starting its foreground pipeline. Wait
+    # briefly for Telegraf to appear, then send it one graceful termination.
+    for ((attempt = 0; attempt < 20; attempt++)); do
+        if pgrep -x telegraf >/dev/null 2>&1; then
+            pkill -TERM -x telegraf || true
+            break
+        fi
+        kill -0 "$child" 2>/dev/null || break
+        sleep 0.1
+    done
+    wait "$child" 2>/dev/null || true
+    exit 0
+}
+
+trap shutdown TERM INT HUP QUIT
+/etc/s6-overlay/scripts/telegraf &
+child=$!
+if (( stopping )); then
+    shutdown
+fi
+wait "$child"

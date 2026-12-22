@@ -18,6 +18,7 @@ lint-assets:
 
 lint-deploy:
 	shellcheck deploy/vps/*.sh deploy/ghost/*.sh
+	shellcheck -s bash deploy/host/templates/scripts/ultrafeeder-telegraf-run.in deploy/host/templates/scripts/check-ultrafeeder-image.in
 	$(PYTHON) tools/lint_deploy.py
 	docker compose --profile jobs --profile maintenance --env-file deploy/container/.env.example -f deploy/container/compose.yaml config --no-env-resolution --quiet
 

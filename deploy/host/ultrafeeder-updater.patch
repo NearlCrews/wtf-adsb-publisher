@@ -1,0 +1,60 @@
+--- a/bin/update-compose-projects
++++ b/bin/update-compose-projects
+@@ -509,0 +510,26 @@
++# Verify every receiver replica runs the image that passed preflight. A
++# multi-platform image index may have a different ID from its selected manifest.
++receiver_runs_tested_image() {
++  local compose_array_name="$1"
++  local expected_image="$2"
++  local -n compose_ref="${compose_array_name}"
++  local containers_output container_id actual_image running_manifest expected_manifest
++  local count=0
++
++  containers_output=$("${compose_ref[@]}" ps --all --quiet ultrafeeder) || return 1
++  while IFS= read -r container_id; do
++    [[ -n "${container_id}" ]] || continue
++    ((count += 1))
++    actual_image=$(docker inspect --format '{{.Image}}' "${container_id}") || return 1
++    [[ "${actual_image}" == "${expected_image}" ]] && continue
++    if [[ -z "${HOST_PLATFORM:-}" ]]; then
++      HOST_PLATFORM=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}' 2>/dev/null) || return 1
++    fi
++    [[ -n "${HOST_PLATFORM}" ]] || return 1
++    running_manifest=$(docker inspect --format '{{if .ImageManifestDescriptor}}{{.ImageManifestDescriptor.digest}}{{end}}' "${container_id}") || return 1
++    expected_manifest=$(docker image inspect --platform "${HOST_PLATFORM}" --format '{{if .Descriptor}}{{.Descriptor.digest}}{{end}}' "${expected_image}") || return 1
++    [[ -n "${running_manifest}" && "${running_manifest}" == "${expected_manifest}" ]] || return 1
++  done <<<"${containers_output}"
++  ((count > 0))
++}
++
+@@ -514 +540 @@
+-  local service config_json image_ref desired_image_id
++  local service config_json image_ref desired_image_id receiver_candidate="" current_image_id
+@@ -517,0 +544 @@
++  local -A desired_images=()
+@@ -614,0 +642 @@
++    desired_images["${service}"]="${desired_image_id}"
+@@ -625,0 +654,19 @@
++  if [[ "${project_dir}" == "${ROOT_DIR}/adsb" ]]; then
++    for service in "${CHANGED_SERVICES[@]}"; do
++      if [[ "${service}" == "ultrafeeder" ]]; then
++        receiver_candidate="${desired_images["${service}"]}"
++        log "Project ${project_name}: testing the receiver image before apply"
++        if ! "${project_dir}/scripts/check-ultrafeeder-image" "${receiver_candidate}"; then
++          error "Project ${project_name}: receiver image preflight failed; running containers were not changed"
++          return 1
++        fi
++        image_ref=$(jq -er --arg service "${service}" '.services[$service].image' <<<"${config_json}") || return 1
++        current_image_id=$(docker image inspect --format '{{.Id}}' "${image_ref}") || return 1
++        if [[ "${current_image_id}" != "${receiver_candidate}" ]]; then
++          error "Project ${project_name}: receiver image changed after preflight; running containers were not changed"
++          return 1
++        fi
++      fi
++    done
++  fi
++
+@@ -632,0 +680,3 @@
++    apply_ok="false"
++  elif [[ -n "${receiver_candidate}" ]] && ! receiver_runs_tested_image compose_cmd "${receiver_candidate}"; then
++    error "Project ${project_name}: running receiver image differs from the tested image"

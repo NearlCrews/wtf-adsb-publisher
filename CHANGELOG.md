@@ -20,6 +20,8 @@ versions, and evidence contract versions are tracked separately.
 - An operator-run private inventory finds literal terms in named files and
   supported nested archives, and flags copies it could not inspect. It does not
   perform or prove privacy erasure.
+- Optional host templates for an ultrafeeder Telegraf shutdown wrapper and
+  offline candidate-image checks.
 
 - Stories for six engine kinds: winds aloft days, foreign military listings,
   operator first sightings, aerobatic practice, unlisted addresses, and

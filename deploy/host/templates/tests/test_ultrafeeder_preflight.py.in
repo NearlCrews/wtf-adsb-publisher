@@ -1,0 +1,185 @@
+"""Exercise the updater's receiver preflight with isolated fake Docker calls."""
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+UPDATER = Path("@@HOST_ROOT@@").parent / "bin/update-compose-projects"
+OLD_IMAGE = "sha256:" + "a" * 64
+NEW_IMAGE = "sha256:" + "b" * 64
+
+FAKE_DOCKER = r"""#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+log = Path(os.environ["FAKE_LOG"])
+service = os.environ["FAKE_SERVICE"]
+old = "sha256:" + "a" * 64
+new = old if os.environ["FAKE_SAME"] == "1" else "sha256:" + "b" * 64
+
+if args[:2] == ["compose", "version"] or args[:1] == ["info"]:
+    pass
+elif args[:1] == ["version"]:
+    print("linux/amd64")
+elif args[:1] == ["compose"]:
+    if "config" in args:
+        if "--services" in args:
+            print(service)
+        elif "--format" in args:
+            print(json.dumps({"services": {service: {"image": "example/receiver:tag"}}}))
+    elif "ps" in args:
+        if "--services" in args:
+            if "running" in args:
+                print(service)
+        else:
+            print("synthetic-container")
+    elif "pull" in args:
+        with log.open("a") as stream:
+            stream.write("pull\n")
+    elif "up" in args:
+        with log.open("a") as stream:
+            stream.write("rollback\n" if "-f" in args else "apply\n")
+    else:
+        raise SystemExit(3)
+elif args[:2] == ["image", "inspect"]:
+    calls = log.read_text() if log.exists() else ""
+    if os.environ["FAKE_DRIFT"] == "1" and "preflight:" in calls:
+        print("sha256:" + "c" * 64)
+    elif os.environ["FAKE_PLATFORM_MATCH"] == "1" and "--platform" in args and "apply\n" in calls:
+        print("sha256:" + "d" * 64)
+    else:
+        print(new)
+elif args[:1] == ["inspect"]:
+    fmt = args[args.index("--format") + 1]
+    if "ImageManifestDescriptor" in fmt:
+        if os.environ["FAKE_PLATFORM_MATCH"] == "1" and log.exists() and "apply\n" in log.read_text():
+            print("sha256:" + "d" * 64)
+    elif "|" in fmt:
+        print("synthetic-container|running|2026-01-01T00:00:00Z|0|healthy")
+    elif fmt == "{{.Image}}":
+        calls = log.read_text() if log.exists() else ""
+        if "rollback\n" in calls:
+            print(old)
+        elif "apply\n" in calls and (os.environ["FAKE_WRONG_APPLY"] == "1" or os.environ["FAKE_PLATFORM_MATCH"] == "1"):
+            print("sha256:" + "c" * 64)
+        else:
+            print(new if "apply\n" in calls else old)
+    elif "Config.Image" in fmt:
+        print("example/receiver:tag")
+    elif "State.Status" in fmt:
+        print("running")
+    elif "Health" in fmt:
+        print("healthy")
+    else:
+        raise SystemExit(4)
+else:
+    raise SystemExit(5)
+"""
+
+
+class UltrafeederPreflightTests(unittest.TestCase):
+    def run_updater(
+        self,
+        *,
+        preflight_exit=0,
+        service="ultrafeeder",
+        same=False,
+        drift=False,
+        wrong=False,
+        platform_match=False,
+    ):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "bin").mkdir()
+            (root / "fakebin").mkdir()
+            (root / "auto-update").mkdir()
+            (root / "adsb/scripts").mkdir(parents=True)
+            shutil.copyfile(UPDATER, root / "bin/update-compose-projects")
+            (root / "bin/update-compose-projects").chmod(0o755)
+            (root / "auto-update/projects.list").write_text("adsb\n")
+            (root / "adsb/docker-compose.yml").write_text("services: {}\n")
+            docker = root / "fakebin/docker"
+            docker.write_text(FAKE_DOCKER)
+            docker.chmod(0o755)
+            preflight = root / "adsb/scripts/check-ultrafeeder-image"
+            preflight.write_text(
+                '#!/usr/bin/env bash\nprintf "preflight:%s\\n" "$1" >> "$FAKE_LOG"\nexit "$FAKE_PREFLIGHT_EXIT"\n'
+            )
+            preflight.chmod(0o755)
+            log = root / "calls.log"
+            environment = {
+                **os.environ,
+                "PATH": str(root / "fakebin") + os.pathsep + os.environ["PATH"],
+                "RUNTIME_DIRECTORY": str(root),
+                "FAKE_LOG": str(log),
+                "FAKE_SERVICE": service,
+                "FAKE_SAME": "1" if same else "0",
+                "FAKE_PREFLIGHT_EXIT": str(preflight_exit),
+                "FAKE_DRIFT": "1" if drift else "0",
+                "FAKE_WRONG_APPLY": "1" if wrong else "0",
+                "FAKE_PLATFORM_MATCH": "1" if platform_match else "0",
+            }
+            result = subprocess.run(
+                [
+                    str(root / "bin/update-compose-projects"),
+                    "--project",
+                    "adsb",
+                    "--no-prune",
+                ],
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            return result, log.read_text().splitlines() if log.exists() else []
+
+    def test_failed_receiver_preflight_never_applies(self):
+        result, calls = self.run_updater(preflight_exit=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, ["pull", "preflight:" + NEW_IMAGE])
+        self.assertIn("receiver image preflight failed", result.stdout + result.stderr)
+
+    def test_receiver_preflight_precedes_apply(self):
+        result, calls = self.run_updater()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, ["pull", "preflight:" + NEW_IMAGE, "apply"])
+
+    def test_unchanged_receiver_skips_preflight(self):
+        result, calls = self.run_updater(same=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, ["pull"])
+
+    def test_other_changed_service_does_not_run_receiver_preflight(self):
+        result, calls = self.run_updater(service="planewatch")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, ["pull", "apply"])
+
+    def test_changed_tag_after_preflight_never_applies(self):
+        result, calls = self.run_updater(drift=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, ["pull", "preflight:" + NEW_IMAGE])
+        self.assertIn(
+            "receiver image changed after preflight", result.stdout + result.stderr
+        )
+
+    def test_wrong_running_image_triggers_rollback(self):
+        result, calls = self.run_updater(wrong=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, ["pull", "preflight:" + NEW_IMAGE, "apply", "rollback"])
+        self.assertIn("running receiver image differs", result.stdout + result.stderr)
+
+    def test_platform_manifest_can_match_despite_different_image_ids(self):
+        result, calls = self.run_updater(platform_match=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, ["pull", "preflight:" + NEW_IMAGE, "apply"])
+
+
+if __name__ == "__main__":
+    unittest.main()

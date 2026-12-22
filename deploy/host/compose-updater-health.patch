@@ -1,0 +1,18 @@
+--- a/bin/update-compose-projects
++++ b/bin/update-compose-projects
+@@ -259 +259 @@
+-      health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${container_id}")
++      health=$(docker inspect --format '{{if index .State "Health"}}{{(index .State "Health").Status}}{{else}}none{{end}}' "${container_id}")
+@@ -290 +290 @@
+-  local fingerprint all_running all_healthy all_without_health ready stable_age
++  local fingerprint all_running all_healthy all_without_health ready stable_age expected_count
+@@ -310 +310,2 @@
+-      if ((${#container_ids[@]} != counts_ref[${service}])); then
++      expected_count="${counts_ref[${service}]}"
++      if ((${#container_ids[@]} != expected_count)); then
+@@ -317 +318 @@
+-        '{{.Id}}|{{.State.Status}}|{{.State.StartedAt}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
++        '{{.Id}}|{{.State.Status}}|{{.State.StartedAt}}|{{.RestartCount}}|{{if index .State "Health"}}{{(index .State "Health").Status}}{{else}}none{{end}}' \
+@@ -446 +447 @@
+-    health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${container_id}")
++    health=$(docker inspect --format '{{if index .State "Health"}}{{(index .State "Health").Status}}{{else}}none{{end}}' "${container_id}")
