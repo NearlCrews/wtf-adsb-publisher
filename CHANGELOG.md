@@ -124,6 +124,7 @@ versions, and evidence contract versions are tracked separately.
 
 - Privacy inventories now report unreadable directories and ambiguous or
   malformed archive entries instead of silently treating them as inspected.
+  An incomplete scan saves its report and exits nonzero.
 - Twelve type designators seen in published stories now have curated names:
   A345, AC95, B773, BE22, BK17, C212, C27J, D11, G200, GC1, LNCE, and U16. A
   story no longer takes its headline from the database's raw description, as

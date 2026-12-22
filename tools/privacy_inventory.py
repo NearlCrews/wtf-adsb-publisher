@@ -366,7 +366,7 @@ def main():
     if parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
         parser.error("The report directory must belong to this user and be private")
     descriptor = os.open(args.terms, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "r") as stream:
+    with os.fdopen(descriptor, "rb") as stream:
         info = os.fstat(stream.fileno())
         if (
             not stat.S_ISREG(info.st_mode)
@@ -375,7 +375,10 @@ def main():
             or info.st_size > 64 * 1024
         ):
             parser.error("The terms file must belong to this user and be private")
-        terms = json.load(stream)
+        raw = stream.read(64 * 1024 + 1)
+        if len(raw) > 64 * 1024:
+            parser.error("The terms file exceeds the size limit")
+        terms = json.loads(raw)
     report = inventory(args.root, terms)
     descriptor = os.open(args.output, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "w") as stream:
@@ -397,11 +400,12 @@ def main():
             }
         )
     )
+    return 2 if report["unresolved"] else 0
 
 
 if __name__ == "__main__":
     try:
-        main()
+        raise SystemExit(main())
     except Exception as error:
         print(f"Privacy inventory stopped ({type(error).__name__}).", file=sys.stderr)
         raise SystemExit(1) from None

@@ -212,6 +212,9 @@ which are not separate filesystem paths. Literal `!` characters in names are
 flagged as ambiguous. The report also flags unreadable files and directories,
 links, duplicate archive member names, special or inconsistent archive entries,
 unsupported archive formats, and archive limits for investigation.
+The command still saves its private report when it finds unresolved entries,
+then exits with status 2 so automation cannot mistake an incomplete scan for
+a completed one. Matches alone do not change the exit status.
 Scanning is limited to supplied roots and selected UTF-8 or UTF-16 forms. It
 also looks for common JSON, HTML, URL-escaped, and Unicode-normalized forms,
 but can miss other encoded, transformed, encrypted, remote, cached, or unlisted

@@ -16,7 +16,7 @@ import unicodedata
 import unittest
 import warnings
 import zipfile
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -295,6 +295,67 @@ class PrivacyInventoryTests(unittest.TestCase):
         self.assertNotEqual(
             subprocess.run(args[:-1] + [str(public / "report.json")], capture_output=True).returncode, 0
         )
+
+    def test_cli_saves_incomplete_report_and_exits_nonzero(self):
+        source = self.root / "source"
+        source.mkdir()
+        (source / "unreadable-link").symlink_to(self.root / "missing")
+        terms = self.root / "terms.json"
+        terms.write_text(json.dumps(["abcdef"]))
+        terms.chmod(0o600)
+        output = self.root / "report.json"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "tools/privacy_inventory.py"),
+                "--terms",
+                str(terms),
+                "--root",
+                str(source),
+                "--output",
+                str(output),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)["unresolved"], 1)
+        self.assertEqual(json.loads(output.read_text())["unresolved"][0]["reason"], "symbolic link")
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("abcdef", result.stdout + result.stderr)
+
+    def test_terms_read_is_bounded_when_size_changes_after_stat(self):
+        terms = self.root / "terms.json"
+        terms.write_bytes(b'["abcdef"]' + b" " * (64 * 1024))
+        terms.chmod(0o600)
+        output = self.root / "report.json"
+        real_fstat = os.fstat
+
+        def stale_size(fd):
+            values = list(real_fstat(fd))
+            values[stat.ST_SIZE] = 1
+            return os.stat_result(values)
+
+        args = [
+            "privacy_inventory.py",
+            "--terms",
+            str(terms),
+            "--root",
+            str(self.root),
+            "--output",
+            str(output),
+        ]
+        error = io.StringIO()
+        with (
+            patch.object(sys, "argv", args),
+            patch.object(privacy_inventory.os, "fstat", side_effect=stale_size),
+            redirect_stderr(error),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            privacy_inventory.main()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("exceeds the size limit", error.getvalue())
+        self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":
