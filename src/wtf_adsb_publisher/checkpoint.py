@@ -32,6 +32,8 @@ def _database(path, *, checkpoint=False):
 def _state(db):
     if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
         raise ValueError("Inbox database integrity check failed")
+    if ingest._has_privacy_staging(db):
+        raise ValueError("Inbox has unresolved privacy staging")
     row = db.execute(
         "SELECT stream_id,generation,cursor,synthetic,health,updated_at FROM feed_stream WHERE singleton=1"
     ).fetchone()

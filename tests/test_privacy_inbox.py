@@ -101,7 +101,7 @@ class PrivacyInboxTests(FeedFixture, unittest.TestCase):
         second.mkdir(mode=0o700)
         with self.assertRaisesRegex(ValueError, "schema"):
             stage_privacy_inbox.stage(self.destination, second / "inbox.sqlite3", [self.event_id], [marker])
-        with self.assertRaisesRegex(ValueError, "complete imported prefix"):
+        with self.assertRaisesRegex(ValueError, "privacy staging"):
             checkpoint.create(self.destination, self.feed, self.root / "not-promotable")
         revival = copy.deepcopy(self.batch)
         revival.update(sequence_start=2, sequence_end=2)

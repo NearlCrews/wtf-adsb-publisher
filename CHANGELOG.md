@@ -26,6 +26,10 @@ versions, and evidence contract versions are tracked separately.
   write-only rsync mirror.
 - A held producer staging copy for selected privacy cases, with a new generation
   and rebuilt sequence numbers. Coordinated removal remains incomplete.
+- A held replacement feed and inbox staged only after producer and consumer
+  history and unrelated materialized evidence agree.
+- A local privacy staging marker keeps inbox health incomplete after import and
+  prevents checkpoint creation until explicit reconciliation.
 
 - Stories for six engine kinds: winds aloft days, foreign military listings,
   operator first sightings, aerobatic practice, unlisted addresses, and

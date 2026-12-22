@@ -46,6 +46,11 @@ def connect(database):
         db.close()
 
 
+def _has_privacy_staging(db):
+    """A locally staged privacy case stays held until explicit reconciliation."""
+    return db.execute("SELECT 1 FROM sqlite_schema WHERE name='privacy_local_staging'").fetchone() is not None
+
+
 def _unknown_extensions(batch, observation, approved):
     declarations = {entry["namespace"]: entry for entry in batch.get("extension_schemas", [])}
     for extension in observation.get("extensions", []):
@@ -260,9 +265,12 @@ def _ingest_directory(
                         "UPDATE feed_observations SET quarantined=? WHERE event_id=?",
                         (quarantined, record["event_id"]),
                     )
+            health = dict(manifest["health"])
+            if _has_privacy_staging(db):
+                health.update(ready=False, complete=False)
             db.execute(
                 "UPDATE feed_stream SET health=?,updated_at=? WHERE singleton=1",
-                (wire.canonical(manifest["health"]).decode(), manifest["updated_at"]),
+                (wire.canonical(health).decode(), manifest["updated_at"]),
             )
         return read_state(publisher_database) if readback else None
     except Exception:
@@ -327,7 +335,7 @@ def read_state(database):
                     }
                 )
         health = json.loads(row["health"])
-        if quarantine:
+        if quarantine or _has_privacy_staging(db):
             health.update(ready=False, complete=False)
         return {
             "observations": observations,

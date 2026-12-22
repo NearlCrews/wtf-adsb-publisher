@@ -306,6 +306,59 @@ journals, swap, and filesystem blocks can retain private data; an
 interrupted operation can leave a private `.privacy-producer-*` directory.
 The scan covers selected encodings and cannot prove complete erasure.
 
+## Stage a replacement feed and inbox
+
+`tools/stage_privacy_replacement.py` connects the held producer and inbox
+staging copies. It also requires the stopped original producer database. Under
+the producer and inbox locks, it checks every original change against the
+inbox's imported change digest, verifies the held producer contains exactly
+the unrelated history and state, and confirms the original inbox covers the
+producer's full head. It stops on gaps, changed generations, divergent
+observations, mismatched extension declarations, or privacy provenance that
+does not match the producer history.
+
+The tool rebuilds a feed for the new generation and imports it into a new
+inbox. It compares unrelated materialized observations and their relevant
+extension schema declarations with the held inbox, preserves existing quarantine,
+and conservatively quarantines extensions until their approved schemas are
+supplied on a later import. It restores the explicitly local privacy tombstones
+and their provenance. The manifest and inbox remain incomplete and held. The local
+staging marker keeps inbox health incomplete on later imports and prevents a
+checkpoint even if quarantine flags are cleared. Selected event IDs remain in
+the local tombstones and provenance table; if a case term matches
+them, staging refuses the result. Literal matches in unrelated identifiers or
+checksum text also cause refusal and require review. A separate scan checks the
+new feed for case terms and selected event IDs, but cannot prove complete erasure.
+
+First let the producer deliver and the inbox import the complete outbox, then
+stop the engine and drain publishing. If new producer changes appear before the
+stop, the history check refuses the replacement and the staging copies must be
+recaptured. All three inputs must be private and owned by the operator. Use
+the same case file for all staging steps, a new
+private destination directory outside the input directories, and a filesystem
+with free space of at least the staged producer size plus twice the staged
+inbox size plus 1 GiB:
+
+```sh
+.venv/bin/python tools/stage_privacy_replacement.py --original-producer /private/engine-state/engine.sqlite3 --staged-producer /private/producer-staging/engine.sqlite3 --staged-inbox /private/inbox-staging/inbox.sqlite3 --case /private/case/case.json --destination /private/replacement
+```
+
+The new directory contains `feed/`, `inbox.sqlite3`, and a private receipt with
+checksums for the feed manifest, staged producer, and rebuilt inbox. These
+checksums detect accidental changes and do not authenticate their source. It
+is published atomically without replacing an existing destination; this step
+requires Linux `renameat2` support. A failure leaves the original inputs in
+place. An interruption may leave a private `.privacy-replacement-*` directory,
+and temporary files, SQLite journals, swap, and filesystem blocks may retain
+private data. Opening the original producer may update its SQLite shared-memory
+index; the staged inbox lock may be created.
+
+Do not activate the replacement on its own. The producer's input journal and
+identity sidecars, every other consumer, the publisher ledger, Ghost, static
+releases, backups, and external copies still require coordinated handling. The
+original producer and old feed still contain the evidence. This is not a
+complete privacy erasure procedure.
+
 ## Offline local feed retention
 
 `tools/compact_local_feed.py` is an operator-run coordinator for an engine and
