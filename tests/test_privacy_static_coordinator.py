@@ -34,7 +34,7 @@ class StaticCoordinatorTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
-        self.token = "a" * 32
+        self.token = "d" * 32
         self.transaction = root / ("privacy-cutover-" + self.token)
         self.transaction.mkdir(mode=0o700)
         self.hold = root / "activation.hold"
@@ -67,6 +67,10 @@ class StaticCoordinatorTests(unittest.TestCase):
         self.archive = root / "release.tar.gz"
         self.archive.write_bytes(data)
         self.archive.chmod(0o600)
+        rendered = self.transaction / "rendered-site"
+        rendered.mkdir(mode=0o700)
+        (rendered / "receipt.json").write_text("{}")
+        (rendered / "receipt.json").chmod(0o600)
         self.manifest = {
             "local_transaction_token": self.token,
             "local_transaction_sha256": "b" * 64,
@@ -78,6 +82,9 @@ class StaticCoordinatorTests(unittest.TestCase):
         patcher = patch.object(
             coordinator, "_local_evidence", side_effect=lambda *_: (self.manifest.copy(), {})
         )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch.object(coordinator.renderer, "build", return_value=(self.archive, self.digest))
         patcher.start()
         self.addCleanup(patcher.stop)
         patcher = patch.object(
@@ -135,6 +142,32 @@ class StaticCoordinatorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs"):
             self.install(lambda *args: calls.append(args))
         self.assertEqual(calls, [])
+
+    def test_installs_rendered_archive_instead_of_source_archive(self):
+        digest, data = self.static.archive(body="clean replacement 2")
+        rendered = self.transaction / "rendered-site/release.tar.gz"
+        rendered.write_bytes(data)
+        rendered.chmod(0o600)
+        self.assertNotEqual(digest, self.digest)
+        coordinator.renderer.build.return_value = (rendered, digest)
+
+        def transport(_phase, _evidence, stream):
+            header = json.loads(stream.readline())
+            self.assertEqual(header["release_sha256"], digest)
+            self.assertEqual(stream.read(), data)
+            request = header["request"]
+            return {
+                "sha256": digest,
+                "healthy": True,
+                "files": 3,
+                "privacy_case_sha256": wire.digest({key: sorted(value) for key, value in request.items()}),
+                "privacy_site_sha256": "c" * 64,
+            }
+
+        self.install(transport)
+        receipt = json.loads((self.transaction / "site-install.json").read_text())
+        self.assertEqual(receipt["source_release_sha256"], self.digest)
+        self.assertEqual(receipt["release_sha256"], digest)
 
     def test_evidence_change_fails_closed(self):
         def change(_phase, _binding, stream):

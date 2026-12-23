@@ -877,9 +877,17 @@ record IDs apart from those selected by the case. The coordinator checks the
 local hold before and after transfer. Before transfer, it restores the held
 Ghost SQL and content into isolated containers, compares the assessed post and
 tag inventory with the restored database, and compares the release snapshot
-with an in-memory copy of the held ledger and that inventory. After a successful
-installation it writes a private `site-install.json` receipt inside the local
-transaction, binding the case, backup, inventory, release, snapshot, and site.
+with an in-memory copy of the held ledger and that inventory. It then renders a
+new site from that verified snapshot and the held ledger in the pinned publisher
+image, with networking disabled and the state and presentation inputs mounted
+read-only. The input archive supplies the snapshot; the generated archive is
+the one installed. Rendering uses cached airframe photos and offline vector
+maps, so map backgrounds can differ from the regular site. It does not mount
+Ghost, AI, or SSH credentials. The private `rendered-site` directory retains
+the generated archive and its receipt for an identical retry. After a successful
+installation the coordinator writes a private `site-install.json` receipt inside
+the local transaction, binding the case, backup, inventory, input and generated
+releases, snapshot, and site.
 The receipt is idempotent and cannot be overwritten with different evidence.
 An interrupted
 check can leave a private `.privacy-provenance-*` directory containing a
@@ -890,8 +898,13 @@ clean its isolated Docker resources before removing that directory:
 .venv/bin/python -c 'import sys; from pathlib import Path; from tools import restore_ghost_backup as r; p = Path(sys.argv[1]); r.cleanup(p / "restore.json", p)' /private/release/.privacy-provenance-EXAMPLE
 ```
 
-This verifies the snapshot, not how the archive's HTML was
-rendered. The coordinator does not retire the rollback, clean backups, or
+An interrupted render can leave a private `.privacy-render-*` directory inside
+the transaction. Its `container.json` identifies the isolated container. After
+confirming that the coordinating process has stopped, remove that exact Docker
+container, verify that Docker no longer lists it, and then remove the private
+workspace before retrying.
+
+The coordinator does not retire the rollback, clean backups, or
 release the static hold. A complete release procedure is not yet available.
 Do not use these intermediate phases for a live case until those steps are in
 place; retain all holds if an installation is interrupted.

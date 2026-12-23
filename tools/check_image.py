@@ -256,6 +256,26 @@ subprocess.run([
 ], check=True, capture_output=True, text=True)
 assert (work / 'site/index.html').is_file()
 assert any((work / 'site/event-media').rglob('*.svg'))
+# Render a production privacy candidate from a held, empty synthetic ledger.
+from wtf_adsb_publisher import public_events
+ledger = public_events.new_ledger('2026-01-01')
+inventory = {'complete': True, 'total': 0, 'as_of_utc': '2026-12-01T00:00:00Z', 'posts': []}
+published = public_events.export_snapshot(ledger, mode='published', as_of=inventory['as_of_utc'], inventory=inventory)
+privacy_inputs = work / 'privacy-input'
+privacy_inputs.mkdir(mode=0o700)
+for name, value in [('ledger.json', {**ledger, 'privacy_ledger_staging': True}), ('snapshot.json', published),
+                    ('config.json', {'production': True, 'site_name': 'Synthetic Site',
+                                     'site_origin': 'https://example.com', 'state_dir': str(privacy_inputs)})]:
+    path = privacy_inputs / name
+    path.write_text(json.dumps(value))
+    path.chmod(0o600)
+report = json.loads(subprocess.check_output([
+    'python', 'tools/render_privacy_release.py', '--ledger', str(privacy_inputs / 'ledger.json'),
+    '--snapshot', str(privacy_inputs / 'snapshot.json'), '--config', str(privacy_inputs / 'config.json'),
+    '--output', str(work / 'privacy-release'),
+], text=True, timeout=600))
+assert report['snapshot_id'] == published['snapshot_id'] and report['files'] > 0
+assert (work / 'privacy-release/release.tar.gz').is_file()
 # Review sites omit social images. Exercise the real production renderer
 # independently using constructed artwork and the bundled source font.
 subprocess.run(['node', '--input-type=module', '-e', '''

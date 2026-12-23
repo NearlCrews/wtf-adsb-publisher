@@ -22,6 +22,7 @@ from tools import prepare_privacy_static as static_request
 from tools import privacy_ghost_baseline as baseline
 from tools import privacy_ghost_candidate as candidate
 from tools import privacy_release_provenance as provenance
+from tools import privacy_render_coordinator as renderer
 from tools import run_container_job as jobs
 from tools import stage_privacy_ledger as ledger
 from tools import stage_privacy_producer as producer
@@ -203,7 +204,7 @@ def install_site(
     with tempfile.TemporaryDirectory(prefix="privacy-static-") as temporary:
         request_path = Path(temporary) / "request.json"
         static_request.prepare(case, ownership, assessment, hold, request_path)
-        checked = static_release.verify(request_path, hold, archive, release_sha256)
+        source_checked = static_release.verify(request_path, hold, archive, release_sha256)
         proof = provenance.verify_held_release(
             held_ledger,
             case,
@@ -226,24 +227,51 @@ def install_site(
             or proof["events"] < 0
         ):
             raise ValueError("Static release provenance is invalid")
+        ready_manifest, ready = _local_evidence(runner, transaction, package, expected_sha256)
+        if (
+            ready_manifest != manifest
+            or ready != before
+            or any(ledger._signature(path) != signature for path, signature in signatures.items())
+        ):
+            raise ValueError("Local privacy evidence changed before static rendering")
+        rendered, rendered_sha256 = renderer.build(
+            runner,
+            transaction,
+            state,
+            archive,
+            release_sha256,
+            proof["snapshot_id"],
+            manifest["case_sha256"],
+            request_path,
+            hold,
+        )
+        checked = static_release.verify(request_path, hold, rendered, rendered_sha256)
+        if checked["case_sha256"] != source_checked["case_sha256"]:
+            raise ValueError("Rendered release differs from the privacy case")
+        render_receipt = transaction / "rendered-site/receipt.json"
+        for path in (rendered, render_receipt):
+            producer._private_file(path)
+            signatures[path] = ledger._signature(path)
         receipt_base = {
             "version": 1,
             "held": True,
             **binding,
-            "release_sha256": release_sha256,
+            "source_release_sha256": release_sha256,
+            "release_sha256": rendered_sha256,
             "snapshot_id": proof["snapshot_id"],
             "events": proof["events"],
             "inventory_sha256": assessed["ghost_inventory_sha256"],
             "backup_sha256": manifest["ghost_backup_sha256"],
+            "render_receipt_sha256": replacement._digest(render_receipt),
         }
         _check_site_receipt(transaction, receipt_base)
         request = publisher._read_json(request_path, static_request.MAX_REQUEST)
-        header = wire.canonical({"request": request, "release_sha256": release_sha256}) + b"\n"
+        header = wire.canonical({"request": request, "release_sha256": rendered_sha256}) + b"\n"
         if len(header) > static_request.MAX_REQUEST:
             raise ValueError("Static privacy installation exceeds its request limit")
         with tempfile.TemporaryFile(mode="w+b", dir=archive.parent) as stream:
             stream.write(header)
-            with archive.open("rb") as source:
+            with rendered.open("rb") as source:
                 size = 0
                 while chunk := source.read(1024 * 1024):
                     size += len(chunk)
@@ -272,7 +300,7 @@ def install_site(
     if (
         not isinstance(result, dict)
         or set(result) != {"sha256", "healthy", "files", "privacy_case_sha256", "privacy_site_sha256"}
-        or result["sha256"] != release_sha256
+        or result["sha256"] != rendered_sha256
         or result["healthy"] is not True
         or type(result["files"]) is not int
         or result["files"] < 1
