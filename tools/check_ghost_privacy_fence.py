@@ -3,6 +3,7 @@
 
 import gzip
 import io
+import json
 import secrets
 import signal
 import subprocess
@@ -10,13 +11,16 @@ import sys
 import tarfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tools import (
+    ghost_privacy_fixture,  # noqa: E402
     privacy_ghost_baseline,  # noqa: E402
     privacy_ghost_candidate,  # noqa: E402
+    privacy_ghost_swap,  # noqa: E402
     stage_privacy_ghost_database,  # noqa: E402
     stage_privacy_publisher,  # noqa: E402
 )
@@ -45,10 +49,63 @@ def _wait_stopped(container):
 def _discard_isolated(token):
     # This rehearsal never exchanges volumes, so token-labeled candidates
     # cannot hold production data even if the process was interrupted.
-    for suffix in ("ghost", "server", "copy", "content-copy", "identity", "inspect"):
+    for suffix in ("ghost", "server", "copy", "content-copy", "identity", "inspect", "anchor"):
         privacy_ghost_candidate._remove_container(privacy_ghost_candidate._name(token, suffix), token)
     for suffix in ("mysql", "content"):
         privacy_ghost_candidate._remove_volume(privacy_ghost_candidate._name(token, suffix), token)
+
+
+def _compose_guard_drill(work, token):
+    project = "wtfprivacy" + token
+    directory = work / "compose-guard"
+    directory.mkdir(mode=0o700)
+    control = directory / "control"
+    control.mkdir(mode=0o755)
+    control.chmod(0o755)
+    guard = ROOT / "deploy/ghost/privacy-entrypoint.sh"
+    label = {restore.LABEL: token}
+    compose = ghost_privacy_fixture.compose(directory, guard, control, label)
+    path = directory / "compose.yaml"
+    path.write_text(json.dumps(compose))
+    command = [
+        "docker",
+        "compose",
+        "--project-name",
+        project,
+        "--project-directory",
+        str(directory),
+        "--file",
+        str(path),
+    ]
+    try:
+        _command([*command, "create", "--pull", "never"], timeout=180)
+        live = {"mysql": project + "_mysql_data", "content": project + "_ghost_content"}
+        with patch.multiple(
+            privacy_ghost_swap,
+            PROJECT=project,
+            COMPOSE_DIRECTORY=directory,
+            LIVE=live,
+            GUARD=guard,
+            CONTROL=control,
+        ):
+            privacy_ghost_swap._service_guard()
+            compose["services"]["ghost"]["volumes"] = compose["services"]["ghost"]["volumes"][1:]
+            path.write_text(json.dumps(compose))
+            _command([*command, "create", "--force-recreate", "--pull", "never", "ghost"], timeout=180)
+            try:
+                privacy_ghost_swap._service_guard()
+            except ValueError:
+                pass
+            else:
+                raise ValueError("Ghost service guard accepted a missing startup guard")
+    finally:
+        subprocess.run(
+            [*command, "down", "--volumes", "--remove-orphans"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=180,
+            check=False,
+        )
 
 
 def main():
@@ -72,6 +129,7 @@ def main():
         )
         try:
             work.mkdir(mode=0o700)
+            _compose_guard_drill(work, token)
             control = work / "control"
             control.mkdir(mode=0o755)
             control.chmod(0o755)
@@ -283,6 +341,8 @@ def main():
             )
             if not candidate["held"]:
                 raise ValueError("Synthetic MySQL candidate is not held")
+            if candidate["root_password_signature"] != privacy_ghost_candidate._signature(work / "password"):
+                raise ValueError("Synthetic MySQL root credential signature changed")
             candidate_server = privacy_ghost_candidate._name(token, "server")
             _command(
                 [

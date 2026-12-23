@@ -28,6 +28,17 @@ VOLUME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{1,254}\Z")
 MAX_SQL = ghost_database.MAX_DUMP_BYTES
 IMPORT_TIMEOUT = 1800
 MIN_FREE_KIB = ghost_database.MIN_FREE_BYTES // 1024
+SIGNATURE_FIELDS = (
+    "st_dev",
+    "st_ino",
+    "st_mode",
+    "st_uid",
+    "st_gid",
+    "st_nlink",
+    "st_size",
+    "st_mtime_ns",
+    "st_ctime_ns",
+)
 MYSQL_COPY_SCRIPT = (
     'test -d /source/mysql; test -d /source/ghost; test -z "$(ls -A /destination)"; '
     "needed=$(du --apparent-size -skx /source | cut -f1); "
@@ -39,9 +50,19 @@ MYSQL_COPY_SCRIPT = (
 
 
 def _name(token, suffix):
-    if not TOKEN.fullmatch(token):
+    if not isinstance(token, str) or not TOKEN.fullmatch(token):
         raise ValueError("Invalid privacy candidate token")
-    if suffix not in {"mysql", "copy", "server", "content", "content-copy", "identity", "inspect", "ghost"}:
+    if suffix not in {
+        "mysql",
+        "copy",
+        "server",
+        "content",
+        "content-copy",
+        "identity",
+        "inspect",
+        "ghost",
+        "anchor",
+    }:
         raise ValueError("Invalid privacy candidate resource")
     return f"wtf-adsb-privacy-{token}-{suffix}"
 
@@ -81,26 +102,19 @@ def _private_file(path, *, secret=False):
 
 
 def _label(token):
-    if not TOKEN.fullmatch(token):
+    if not isinstance(token, str) or not TOKEN.fullmatch(token):
         raise ValueError("Invalid privacy candidate token")
     return f"{LABEL}={token}"
 
 
 def _unchanged(path, before):
     after = path.stat()
-    return all(
-        getattr(before, field) == getattr(after, field)
-        for field in (
-            "st_dev",
-            "st_ino",
-            "st_size",
-            "st_mtime_ns",
-            "st_ctime_ns",
-            "st_mode",
-            "st_uid",
-            "st_gid",
-        )
-    )
+    return all(getattr(before, field) == getattr(after, field) for field in SIGNATURE_FIELDS)
+
+
+def _signature(path):
+    info = path.stat()
+    return [getattr(info, field) for field in SIGNATURE_FIELDS]
 
 
 def _container_exists(name):
@@ -212,6 +226,7 @@ def cleanup(token, *, identities=None):
             raise ValueError("Privacy candidate volume identity changed")
         if not isinstance(identities.get(suffix), str) or _volume_identity(name, token) != identities[suffix]:
             raise ValueError("Ghost candidate volume may contain original data")
+    _remove_container(_name(token, "anchor"), token)
     for suffix in ("mysql", "content"):
         _remove_volume(_name(token, suffix), token)
 
@@ -285,6 +300,7 @@ def prepare_mysql(source_volume, held_sql, root_password, token, *, record_ident
     held_sql, root_password = _private_file(held_sql), _private_file(root_password, secret=True)
     before_sql = held_sql.stat()
     before_password = root_password.stat()
+    password_signature = [getattr(before_password, field) for field in SIGNATURE_FIELDS]
     with gzip.open(held_sql, "rb") as stream:
         if stream.read(len(ghost_database.HELD_SQL_PREFIX)) != ghost_database.HELD_SQL_PREFIX:
             raise ValueError("Ghost candidate SQL is not held")
@@ -389,7 +405,14 @@ def prepare_mysql(source_volume, held_sql, root_password, token, *, record_ident
         _unused(volume)
         if _volume_identity(volume, token) != identity:
             raise ValueError("Ghost candidate volume changed during preparation")
-        return {"volume": volume, "identity": identity, "held": True}
+        if not _unchanged(held_sql, before_sql) or not _unchanged(root_password, before_password):
+            raise ValueError("Ghost candidate input changed during preparation")
+        return {
+            "volume": volume,
+            "identity": identity,
+            "root_password_signature": password_signature,
+            "held": True,
+        }
     except BaseException:
         if created:
             _remove_container(server, token)

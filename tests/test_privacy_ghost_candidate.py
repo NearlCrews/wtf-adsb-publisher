@@ -70,15 +70,16 @@ class GhostCandidateContentTests(unittest.TestCase):
                     candidate._validate_content(self.path)
 
     def test_cleanup_rejects_invalid_token_before_calling_docker(self):
-        with self.assertRaisesRegex(ValueError, "token"):
-            candidate.cleanup("../../not-a-token")
+        for token in ("../../not-a-token", None):
+            with self.subTest(token=token), self.assertRaisesRegex(ValueError, "token"):
+                candidate.cleanup(token)
 
     def test_cleanup_refuses_to_delete_a_volume_with_a_changed_identity(self):
         token = "a" * 32
         volume = candidate._name(token, "mysql")
         result = json.dumps([{"Name": volume, "Labels": {candidate.LABEL: token}}]).encode()
         with (
-            patch.object(candidate, "_remove_container"),
+            patch.object(candidate, "_remove_container") as remove_container,
             patch.object(candidate, "_volume_exists", side_effect=lambda name: name == volume),
             patch.object(candidate, "_run", return_value=result),
             patch.object(candidate, "_volume_identity", return_value="12:34"),
@@ -87,6 +88,9 @@ class GhostCandidateContentTests(unittest.TestCase):
         ):
             candidate.cleanup(token, identities={"mysql": "56:78"})
         remove.assert_not_called()
+        self.assertNotIn(
+            candidate._name(token, "anchor"), [call.args[0] for call in remove_container.call_args_list]
+        )
 
     def test_cleanup_does_not_report_success_when_docker_is_unavailable(self):
         failure = subprocess.CalledProcessError(1, "docker")

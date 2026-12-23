@@ -76,6 +76,7 @@ jobs:
         env:
           UV_OFFLINE: "1"
           WTF_ADSB_ENGINE_SOURCE: ${{ github.workspace }}/.private/integration/wtf-adsb-engine/src
+      - run: make test-ghost-swap-root
       - run: make image IMAGE="$IMAGE"
       - run: make test-image IMAGE="$IMAGE"
       - name: Extract the image inventory

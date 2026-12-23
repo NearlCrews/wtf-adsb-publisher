@@ -5,7 +5,7 @@ THEME_TOOLS = npm --silent --prefix tools/ghost-theme run
 IMAGE ?= wtf-adsb-publisher:local
 export CHROMIUM_PATH
 
-.PHONY: lint lint-python lint-assets lint-deploy lint-theme theme-build test test-theme test-ghost test-ghost-db check package docs test-wheel prepare-checks image test-image image-check
+.PHONY: lint lint-python lint-assets lint-deploy lint-theme theme-build test test-theme test-ghost test-ghost-db test-ghost-swap-root check package docs test-wheel prepare-checks image test-image image-check
 
 lint: lint-python lint-assets lint-deploy lint-theme
 
@@ -48,6 +48,9 @@ test-ghost: lint-theme
 test-ghost-db:
 	$(PYTHON) tools/check_ghost_database_staging.py
 	$(PYTHON) tools/check_ghost_privacy_fence.py
+
+test-ghost-swap-root:
+	sudo -n $(PYTHON) tools/check_ghost_privacy_swap.py
 
 package:
 	$(PYTHON) -m build --no-isolation

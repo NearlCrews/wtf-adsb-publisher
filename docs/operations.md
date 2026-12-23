@@ -743,6 +743,12 @@ sanitize the public site, remove retained copies, or release the local holds.
 An interrupted process can leave a private `.privacy-ghost-package-*` file;
 remove it only after confirming that the process has stopped.
 
+For development verification, `make test-ghost-swap-root` uses passwordless
+`sudo` and Docker to rehearse a held volume exchange and interrupted recovery
+with disposable, uniquely named containers and volumes. It does not use the
+production Ghost volumes. The normal `make check` also tests the exchange
+journal and its refusal conditions without requiring root.
+
 `tools/privacy_ghost_baseline.py` can compare the package's original Ghost
 data with a fresh private SQL dump and the stopped Ghost content volume. Supply
 the package's independently recorded SHA-256 digest, and use the same MySQL
