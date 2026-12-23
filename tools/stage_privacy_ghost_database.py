@@ -484,11 +484,16 @@ def _dump(mysql, destination):
             process.stdout.close()
 
 
-def _rehearsal_archive(backup, sql_dump, destination):
+def _rehearsal_archive(backup, sql_dump, destination, *, content_override=None):
     """Assemble a private temporary Ghost backup solely for an isolated restore."""
     names = ("ghost.sql.gz", "content.tar.gz", "configuration.tar.gz")
     with tarfile.open(backup, "r:") as source:
-        sizes = [source.getmember(name).size for name in names[1:]]
+        sizes = [
+            content_override.stat().st_size
+            if name == "content.tar.gz" and content_override
+            else source.getmember(name).size
+            for name in names[1:]
+        ]
         estimate = sql_dump.stat().st_size
         estimate += max(SPACE_CHECK_BYTES, estimate // 100)
         if any(size < 0 for size in sizes) or estimate + sum(sizes) > MAX_REHEARSAL_BYTES:
@@ -516,8 +521,9 @@ def _rehearsal_archive(backup, sql_dump, destination):
             member = source.getmember(name)
             if not member.isfile() or member.size < 0:
                 raise StageError("Invalid Ghost backup payload")
-            sizes[name] = member.size
-            with source.extractfile(member) as stream:
+            override = content_override if name == "content.tar.gz" else None
+            sizes[name] = override.stat().st_size if override else member.size
+            with override.open("rb") if override else source.extractfile(member) as stream:
                 hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
         total = sum(sizes.values())
         if total > MAX_REHEARSAL_BYTES or shutil.disk_usage(destination.parent).free < total + MIN_FREE_BYTES:
@@ -530,7 +536,12 @@ def _rehearsal_archive(backup, sql_dump, destination):
                 for name in names:
                     item = tarfile.TarInfo(name)
                     item.size, item.mode = sizes[name], 0o600
-                    stream = unheld.open("rb") if name == "ghost.sql.gz" else source.extractfile(name)
+                    if name == "ghost.sql.gz":
+                        stream = unheld.open("rb")
+                    elif name == "content.tar.gz" and content_override:
+                        stream = content_override.open("rb")
+                    else:
+                        stream = source.extractfile(name)
                     with stream:
                         archive.addfile(item, stream)
                 for name, data in (("SHA256SUMS", checksums), ("manifest.txt", manifest)):

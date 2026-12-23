@@ -615,6 +615,52 @@ prior backups, reconcile other consumers, or prove that external copies are
 gone. It also cannot detect every encoding or reference in a database value.
 Keep it private and do not install it independently of a coordinated recovery.
 
+## Stage Ghost content for privacy removal
+
+`tools/stage_privacy_ghost_content.py` prepares a held content archive for the
+same case, backup, and held SQL database. It removes only the files named in a
+private selection and refuses to infer that an image or other media file belongs
+to the case. Review the content inventory, the selected posts, their media, and
+any transformed copies before making the selection. The selection can include
+only regular files under `images/`, `files/`, or `media/`; paths are relative to
+the Ghost content directory. An empty selection is permitted when there are no
+identified files to remove.
+
+Write a mode-0600 JSON file in a private directory, using the matching values
+from the held SQL `receipt.json`. This example uses placeholder checksums:
+
+```json
+{"version":1,"case_sha256":"CASE_CHECKSUM","ghost_backup_sha256":"BACKUP_CHECKSUM","staged_sql_sha256":"SQL_CHECKSUM","files":["images/example/selected.jpg"]}
+```
+
+Keep the publisher fenced and the source backup unchanged. Run the tool with a
+new destination outside the input directories:
+
+```sh
+.venv/bin/python tools/stage_privacy_ghost_content.py --backup /private/backup/ghost.tar --case /private/case/case.json --assessment /private/assessments/case-001/assessment.json --ownership /private/bundles/case-001/ghost-ownership.json --held-database /private/ghost-database/case-001 --selection /private/case/content-selection.json --destination /private/ghost-content/case-001
+```
+
+The tool checks the input bindings, extracts the trusted content backup into a
+private temporary workspace, removes the selected files, and scans the remaining
+names and supported file contents for case terms and identifiers, and rejects
+unselected files that are byte-identical to a selected file. It restores
+the held SQL and new content together in isolated Ghost and MySQL containers,
+then checks database text and binary values for the case and selected content
+paths and filenames. Filename matching also catches common resized image URLs;
+an unrelated shared filename can therefore stop the operation for review. The
+tool refuses unsafe archive entries, ambiguous paths, unreadable content,
+unsupported links, unresolved scans, changed inputs, and remaining references.
+The result is `content.tar.gz` and a sensitive, case-bound `receipt.json`. The
+selection and all staging artifacts are sensitive and require later cleanup.
+After a forced interruption, use the Ghost assessment cleanup command above
+with the content staging destination's parent.
+
+The archive remains held and must not be installed independently. Literal
+scans cannot recognize every encoding, resized image, visual subject, or
+derived reference, and they cannot establish erasure. Configuration, the live
+database and content, static releases, backups, and external copies remain
+unchanged. A coordinated recovery still needs to handle all of those copies.
+
 ## Retire a static rollback for a privacy case
 
 The static receiver normally keeps the previous site as a rollback copy. After
