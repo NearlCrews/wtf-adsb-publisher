@@ -762,6 +762,47 @@ or reserve the volume for a later replacement.
 .venv/bin/python tools/privacy_ghost_baseline.py --package /private/ghost-package/case-001.tar --expected-package-sha256 PACKAGE_SHA256 --live-sql /private/live-check/ghost.sql.gz --live-content /private/live-ghost-content
 ```
 
+## Coordinate a held Ghost exchange
+
+`tools/privacy_ghost_coordinator.py` can transfer the case-bound package and
+run the held Ghost preparation phases over pinned SSH. The website must have
+the matching publisher source installed at
+`/usr/local/lib/wtf-adsb/privacy-source`, owned by root and unwritable by the
+SSH account. Its `vendor` directory must contain the publisher's locked
+runtime dependencies for the website's Python version and architecture.
+Install the startup and backup guards described in [hosting](hosting.md)
+before using this operation. The SSH key, known-hosts file, and their parent
+directories must be private. The target account must be permitted to run the
+root-owned receiver with noninteractive `sudo`.
+
+This is an intermediate recovery operation. It stops Ghost and MySQL and keeps
+their startup hold in place. It does not publish the sanitized site, clear
+quarantined originals or backups, update the exclusion policy, or release the
+local and website holds. Do not use these phases as a complete erasure
+procedure. The package and transaction directories contain sensitive data.
+
+With the matching local transaction held and its package digest recorded,
+the following example runs the phases in order:
+
+```sh
+ghost_args=(--jobs-config /private/config/jobs.json --transaction /private/transactions/privacy-cutover-TRANSACTION_ID --package /private/ghost-package/case-001.tar --package-sha256 PACKAGE_SHA256 --ssh-target operator@website.example --ssh-key /private/ssh/key --ssh-known-hosts /private/ssh/known_hosts --ssh-host-key-alias website.example)
+.venv/bin/python tools/privacy_ghost_coordinator.py "${ghost_args[@]}" receive
+.venv/bin/python tools/privacy_ghost_coordinator.py "${ghost_args[@]}" begin
+.venv/bin/python tools/privacy_ghost_coordinator.py "${ghost_args[@]}" quiesce
+.venv/bin/python tools/privacy_ghost_coordinator.py "${ghost_args[@]}" prepare
+.venv/bin/python tools/privacy_ghost_coordinator.py "${ghost_args[@]}" exchange
+```
+
+The coordinator verifies the local hold and package before and after each
+remote phase. The website records its hold before stopping services, compares
+the stopped source with the package, and journals candidate volume identities
+before the exchange. The original volumes remain in protected quarantine.
+After an interruption, preserve both holds and retry the interrupted phase.
+If an exchange journal exists, resume with `exchange`, not `prepare`. A
+stopped Ghost requires resuming `quiesce`, not repeating `begin`. An
+interrupted transfer may leave a private `.ghost-package-*` file; remove it
+only after confirming that the receiver has stopped.
+
 ## Retire a static rollback for a privacy case
 
 The static receiver normally keeps the previous site as a rollback copy. After
