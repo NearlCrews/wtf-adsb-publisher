@@ -64,6 +64,25 @@ class GhostSSHTests(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=yes", commands[0])
         self.assertNotIn("private request and archive", commands[0])
 
+    def test_static_retirement_phases_require_private_streams(self):
+        payload = self.root / "request"
+        payload.write_bytes(b"private request")
+        commands = []
+
+        def fake(command, **kwargs):
+            commands.append(command)
+            return self.original_popen(
+                ["python3", "-c", 'import sys; sys.stdin.buffer.read(); print("{}")'], **kwargs
+            )
+
+        with patch.object(ssh.subprocess, "Popen", side_effect=fake):
+            for phase in ("site-assess", "site-retire"):
+                with self.subTest(phase=phase), payload.open("rb") as stream:
+                    self.assertEqual(self.transport(phase, self.evidence, stream), {})
+                with self.assertRaises(ValueError):
+                    self.transport(phase, self.evidence, None)
+        self.assertEqual([command[-5] for command in commands], ["site-assess", "site-retire"])
+
     def test_invalid_target_credentials_or_operation_refuse_before_execution(self):
         for target in ("-oProxyCommand=bad", "operator@bad host", "operator@-bad", "operator@a..b"):
             with self.subTest(target=target), self.assertRaises(ValueError):

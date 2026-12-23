@@ -153,9 +153,19 @@ def _receipt_directory(root, sync_directory):
 
 
 def run(
-    root, mode, stream, writer_lock, inventory, production_site, published_events, write_json, sync_directory
+    root,
+    mode,
+    stream,
+    writer_lock,
+    inventory,
+    production_site,
+    published_events,
+    write_json,
+    sync_directory,
+    *,
+    require_match=True,
 ):
-    if mode not in {"--privacy-assess", "--privacy-retire"}:
+    if mode not in {"--privacy-assess", "--privacy-retire"} or type(require_match) is not bool:
         raise ValueError("Invalid privacy operation")
     request = _read(stream, mode)
     terms, records, identifiers = request["terms"], request["record_ids"], request["identifiers"]
@@ -231,7 +241,7 @@ def run(
                 raise ValueError("The assessed static rollback changed")
             if request["backup_sha256"] != backup_digest:
                 raise ValueError("The assessed static rollback changed")
-            if not matched:
+            if not matched and require_match:
                 raise ValueError("The static rollback has no detected case reference")
             write_json(
                 journal,

@@ -44,7 +44,7 @@ class Transport:
 
     def __call__(self, phase, evidence, stream):
         if (
-            phase not in coordinator.PHASES | {"site-install"}
+            phase not in coordinator.PHASES | {"site-install", "site-assess", "site-retire"}
             or not isinstance(evidence, dict)
             or set(evidence) != {"token", "package_sha256", "case_sha256", "local_sha256"}
             or not isinstance(evidence["token"], str)
@@ -53,7 +53,7 @@ class Transport:
                 not isinstance(evidence[key], str) or not DIGEST.fullmatch(evidence[key])
                 for key in ("package_sha256", "case_sha256", "local_sha256")
             )
-            or (phase in {"receive", "site-install"}) != (stream is not None)
+            or (phase in {"receive", "site-install", "site-assess", "site-retire"}) != (stream is not None)
         ):
             raise ValueError("Invalid Ghost SSH operation")
         _path(self.identity)

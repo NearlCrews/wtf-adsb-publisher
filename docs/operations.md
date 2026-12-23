@@ -904,10 +904,31 @@ confirming that the coordinating process has stopped, remove that exact Docker
 container, verify that Docker no longer lists it, and then remove the private
 workspace before retrying.
 
-The coordinator does not retire the rollback, clean backups, or
-release the static hold. A complete release procedure is not yet available.
-Do not use these intermediate phases for a live case until those steps are in
-place; retain all holds if an installation is interrupted.
+The coordinator can then assess and retire the matching rollback while the
+same local, Ghost, and static-site holds remain in place:
+
+```sh
+.venv/bin/python tools/privacy_ghost_coordinator.py "${ghost_args[@]}" --assessment /private/assessments/case-001/assessment.json site-retire
+```
+
+This requires the `site-install.json` and `rendered-site` receipts from the
+installation. It verifies the installed release and its case, assesses the
+current site and rollback under the website locks, and records a private
+`site-retirement-plan.json` before requesting deletion. The rollback must
+still match the original site captured by the installation and the assessed
+inventory. This coordinated command removes that old site even if the scan
+finds no case reference, because the scan cannot recognize every representation.
+The receiver journals its deletion and the local coordinator records a private
+`site-retirement.json` on success. If interrupted or the response is lost, keep
+all holds and retry the same command; it uses the original plan and does not
+reassess a partially deleted rollback. The operation stops if the site, case,
+receipt, or held evidence changes. A missing rollback needs separate assessment.
+
+This removes only the matched static rollback. It does not clean other backups,
+quarantined originals, or external copies, update the exclusion policy, or
+release the holds. A complete release procedure is not yet available. Do not
+use these intermediate phases for a live case until those steps are in place;
+retain all holds if an installation is interrupted.
 
 With the SSH alias for the static host in `STATIC_HOST`, first assess the
 current production site and its rollback copy:

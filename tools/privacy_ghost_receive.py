@@ -8,6 +8,7 @@ completes privacy erasure.
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 if not __package__:
@@ -184,6 +186,86 @@ def install_site(transaction, token, package_sha256, case_sha256, local_sha256, 
     return result
 
 
+def retire_site(transaction, token, package_sha256, case_sha256, local_sha256, stream, *, assess):
+    """Assess or retire the rollback while both Ghost and the installed site stay held."""
+    raw = stream.read(512 * 1024 + 1)
+    if len(raw) > 512 * 1024:
+        raise ValueError("Static privacy request exceeds its limit")
+    value = public_events.loads_strict(raw)
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"request", "release_sha256", "site_sha256"}
+        or not isinstance(value["request"], dict)
+        or not swap._check_hash(value["release_sha256"])
+        or not swap._check_hash(value["site_sha256"])
+    ):
+        raise ValueError("Invalid static privacy retirement")
+    mode = "--privacy-assess" if assess else "--privacy-retire"
+    encoded = wire.canonical(value["request"])
+    with exchange.held_exchange(transaction, token, package_sha256, case_sha256, local_sha256):
+        receiver = _static_receiver()
+        import privacy_site_retire as privacy
+
+        request = privacy._read(io.BytesIO(encoded), mode)
+        request_case = privacy._digest(
+            {key: sorted(request[key]) for key in ("terms", "record_ids", "identifiers")}
+        )
+        if not assess and request["site_sha256"] != value["site_sha256"]:
+            raise ValueError("Static retirement site differs from its installation")
+
+        def check_hold():
+            marker = privacy._private_json(receiver.ROOT / "privacy-release.hold")
+            receipt = privacy._private_json(receiver.ROOT / "autopilot-release.json")
+            if (
+                not isinstance(marker, dict)
+                or set(marker) != {"version", "case_sha256", "release_sha256", "source_site_sha256"}
+                or type(marker["version"]) is not int
+                or marker["version"] != 1
+                or marker["case_sha256"] != request_case
+                or marker["release_sha256"] != value["release_sha256"]
+                or not swap._check_hash(marker["source_site_sha256"])
+                or (not assess and request["backup_sha256"] != marker["source_site_sha256"])
+                or not isinstance(receipt, dict)
+                or receipt.get("healthy") is not True
+                or receipt.get("sha256") != value["release_sha256"]
+                or receipt.get("privacy_case_sha256") != request_case
+                or receipt.get("privacy_site_sha256") != value["site_sha256"]
+            ):
+                raise ValueError("Static privacy installation is not held for this case")
+            return marker, receipt
+
+        held_source = []
+
+        @contextmanager
+        def guarded_lock():
+            with receiver.writer_lock():
+                before = check_hold()
+                held_source.append(before[0]["source_site_sha256"])
+                try:
+                    yield
+                finally:
+                    if check_hold() != before:
+                        raise ValueError("Static privacy installation changed during retirement")
+
+        result = privacy.run(
+            receiver.ROOT,
+            mode,
+            io.BytesIO(encoded),
+            guarded_lock,
+            receiver.inventory,
+            receiver.production_site,
+            receiver.published_events,
+            receiver.write_json,
+            receiver.sync_directory,
+            require_match=False,
+        )
+        if result.get("site_sha256") != value["site_sha256"]:
+            raise ValueError("Static privacy site differs from its installation")
+        if assess and result.get("backup_present") is True and result.get("backup_sha256") != held_source[0]:
+            raise ValueError("Static rollback differs from the held source site")
+        return result
+
+
 def run_phase(phase, token, package_sha256, case_sha256, local_sha256, stream):
     """Execute one held phase for an authenticated, locally verified caller."""
     if phase == "receive":
@@ -196,7 +278,7 @@ def run_phase(phase, token, package_sha256, case_sha256, local_sha256, stream):
         "verify-exchange": exchange.verify,
     }
     if (
-        phase not in {*phases, "site-install"}
+        phase not in {*phases, "site-install", "site-assess", "site-retire"}
         or not isinstance(token, str)
         or not candidate.TOKEN.fullmatch(token)
     ):
@@ -206,6 +288,16 @@ def run_phase(phase, token, package_sha256, case_sha256, local_sha256, stream):
     transaction = swap.TRANSACTIONS / ("privacy-cutover-" + token)
     if phase == "site-install":
         return install_site(transaction, token, package_sha256, case_sha256, local_sha256, stream)
+    if phase in {"site-assess", "site-retire"}:
+        return retire_site(
+            transaction,
+            token,
+            package_sha256,
+            case_sha256,
+            local_sha256,
+            stream,
+            assess=phase == "site-assess",
+        )
     return phases[phase](transaction, token, package_sha256, case_sha256, local_sha256)
 
 
@@ -213,7 +305,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "phase",
-        choices=("receive", "begin", "quiesce", "prepare", "exchange", "verify-exchange", "site-install"),
+        choices=(
+            "receive",
+            "begin",
+            "quiesce",
+            "prepare",
+            "exchange",
+            "verify-exchange",
+            "site-install",
+            "site-assess",
+            "site-retire",
+        ),
     )
     parser.add_argument("token")
     parser.add_argument("package_sha256")

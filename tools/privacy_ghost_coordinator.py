@@ -333,7 +333,7 @@ def main():
     parser.add_argument("--ghost-backup", type=Path)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--release-sha256")
-    parser.add_argument("phase", choices=sorted(PHASES | {"site-install"}))
+    parser.add_argument("phase", choices=sorted(PHASES | {"site-install", "site-retire"}))
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -366,6 +366,17 @@ def main():
                 args.archive,
                 args.release_sha256,
                 transport,
+            )
+        elif args.phase == "site-retire":
+            if args.assessment is None or any(
+                value is not None
+                for value in (args.ghost_inventory, args.ghost_backup, args.archive, args.release_sha256)
+            ):
+                raise ValueError("Static retirement requires only the Ghost assessment")
+            from tools import privacy_site_coordinator
+
+            result = privacy_site_coordinator.retire(
+                runner, args.transaction, args.package, args.package_sha256, args.assessment, transport
             )
         else:
             if any(
