@@ -31,6 +31,17 @@ The two `npm ci` commands install the root lint tools and the theme tools.
 `make prepare-checks` downloads the checksum-pinned Chrome for Testing build of
 Chromium and pulls the pinned Ghost, Caddy, and MySQL test images.
 
+With compatible engine and publisher images built locally, run the separate
+held exclusion-transition rehearsal:
+
+```sh
+make test-exclusion-transition ENGINE_IMAGE=wtf-adsb-engine:local IMAGE=wtf-adsb-publisher:local
+```
+
+It creates a uniquely named, network-disabled Compose project with synthetic
+state, checks the real image guards and mount preflight, and removes its test
+containers. It does not use the production Compose project.
+
 ## Run the checks
 
 `make check` runs Python, configuration, and asset lint; documentation links;

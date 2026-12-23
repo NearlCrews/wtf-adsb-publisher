@@ -6,6 +6,7 @@ coordinated recovery, not permission to start the engine or publish the site.
 """
 
 import argparse
+import copy
 import ctypes
 import hashlib
 import json
@@ -229,6 +230,7 @@ def _runtime_preflight(
     *,
     legacy=False,
     expected_archive=UNSPECIFIED_ARCHIVE,
+    capture=None,
 ):
     """Verify the stopped services, configured mounts, and actual image guards."""
     if (
@@ -436,16 +438,19 @@ with tempfile.TemporaryDirectory() as root:
                 _command(["docker", "rm", "--force", container], check=False)
             except (OSError, subprocess.SubprocessError):
                 pass
-    return wire.digest(
-        {
-            "engine_image": image,
-            "publisher_image": publisher_image,
-            "publisher_config": signature,
-            "engine_config": config_sha256,
-            "compose_directory": str(compose_directory),
-            **({"viewer": viewer_runtime} if not legacy else {}),
-        }
-    )
+    runtime = {
+        "engine_image": image,
+        "publisher_image": publisher_image,
+        "publisher_config": signature,
+        "engine_config": config_sha256,
+        "compose_directory": str(compose_directory),
+        **({"viewer": viewer_runtime} if not legacy else {}),
+    }
+    if capture is not None:
+        if not isinstance(capture, dict) or capture:
+            raise StageError("Runtime evidence destination must be an empty mapping")
+        capture.update(runtime)
+    return wire.digest(runtime)
 
 
 def _exists(path):
@@ -838,13 +843,15 @@ def _locks(stack, runner, producer, archive=None):
         stage_privacy_inbox._check_sidecars(archive)
 
 
-def _runtime_for_record(runner, record):
+def _runtime_for_record(runner, record, *, capture=None):
     targets = record["targets"]
     options = {}
     if record["version"] == 1:
         options["legacy"] = True
     elif record["version"] == 3:
         options["expected_archive"] = Path(targets[5]["live"]) if len(targets) == 6 else None
+    if capture is not None:
+        options["capture"] = capture
     return _runtime_preflight(
         runner,
         Path(record["compose_directory"]),
@@ -1144,7 +1151,7 @@ def install(
         return _run_transaction(runner, transaction, record)
 
 
-def resume(runner, transaction, *, verify_only=False):
+def _read_record(runner, transaction):
     transaction = Path(transaction).absolute()
     stage_privacy_publisher._private_directory(transaction)
     record = stage_privacy_publisher._read_json(transaction / "transaction.json")
@@ -1170,6 +1177,7 @@ def resume(runner, transaction, *, verify_only=False):
         or not isinstance(record["token"], str)
         or not TOKEN.fullmatch(record["token"])
         or transaction.name != "privacy-cutover-" + record["token"]
+        or not isinstance(record["phase"], str)
         or record["phase"] not in {"installing", "held"}
         or not isinstance(record["targets"], list)
         or len(record["targets"]) not in {len(NAMES), len(NAMES) + 1}
@@ -1239,14 +1247,36 @@ def resume(runner, transaction, *, verify_only=False):
         "live"
     ] != str(Path(runner.config["publisher_state_directory"]).absolute()):
         raise StageError("Privacy cutover transaction does not match the configured state")
+    return record
+
+
+def _confirm_record(runner, transaction, expected):
+    if _read_record(runner, transaction) != expected:
+        raise StageError("Privacy cutover transaction changed while acquiring locks")
+
+
+def resume(runner, transaction, *, verify_only=False):
+    transaction = Path(transaction).absolute()
+    record = _read_record(runner, transaction)
+    producer = Path(record["targets"][0]["live"])
     with ExitStack() as stack:
         archive = Path(record["targets"][5]["live"]) if len(record["targets"]) > len(NAMES) else None
         _locks(stack, runner, producer, archive)
-        if _runtime_for_record(runner, record) != record["runtime_sha256"]:
+        _confirm_record(runner, transaction, record)
+        from tools import install_privacy_exclusion_transition as binding
+
+        overlay = binding.held_overlay(runner, transaction, record)
+        effective = copy.deepcopy(record)
+        if overlay is not None:
+            effective["runtime_sha256"] = overlay["runtime_after"]
+            effective["targets"][0]["after"] = overlay["producer_after"]
+        if _runtime_for_record(runner, effective) != effective["runtime_sha256"]:
             raise StageError("The privacy cutover runtime changed")
         if verify_only and record["phase"] != "held":
             raise StageError("Privacy cutover has not reached its held state")
-        return _run_transaction(runner, transaction, record, verify_only=verify_only)
+        return _run_transaction(
+            runner, transaction, effective, verify_only=verify_only or overlay is not None
+        )
 
 
 def main():

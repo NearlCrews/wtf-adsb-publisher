@@ -7,6 +7,8 @@ versions, and evidence contract versions are tracked separately.
 
 ### Added
 
+- A recoverable held exclusion transition that installs the policy, engine
+  configuration, and rebound producer without changing the original case record.
 - Held privacy staging and recoverable local cutover for the current and older
   saved-writing journal schemas, with case-scoped checks and source verification.
 - A held aircraft-exclusion preparation command that preserves existing

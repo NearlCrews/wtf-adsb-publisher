@@ -3,9 +3,10 @@ HOST_PYTHON ?= python3
 export PATH := $(CURDIR)/.venv/bin:$(CURDIR)/tools/ghost-theme/node_modules/node/bin:$(PATH)
 THEME_TOOLS = npm --silent --prefix tools/ghost-theme run
 IMAGE ?= wtf-adsb-publisher:local
+ENGINE_IMAGE ?= wtf-adsb-engine:local
 export CHROMIUM_PATH
 
-.PHONY: lint lint-python lint-assets lint-deploy lint-theme theme-build test test-theme test-ghost test-ghost-db test-ghost-swap-root check package docs test-wheel prepare-checks image test-image image-check
+.PHONY: lint lint-python lint-assets lint-deploy lint-theme theme-build test test-theme test-ghost test-ghost-db test-ghost-swap-root test-exclusion-transition check package docs test-wheel prepare-checks image test-image image-check
 
 lint: lint-python lint-assets lint-deploy lint-theme
 
@@ -51,6 +52,9 @@ test-ghost-db:
 
 test-ghost-swap-root:
 	sudo -n $(PYTHON) tools/check_ghost_privacy_swap.py
+
+test-exclusion-transition:
+	$(PYTHON) tools/check_privacy_exclusion_transition.py --engine-image "$(ENGINE_IMAGE)" --publisher-image "$(IMAGE)"
 
 package:
 	$(PYTHON) -m build --no-isolation

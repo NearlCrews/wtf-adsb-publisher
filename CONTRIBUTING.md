@@ -18,6 +18,7 @@ make test
 make test-theme
 make test-ghost
 make test-ghost-db
+make test-exclusion-transition
 make test-wheel
 make image
 make test-image
@@ -25,6 +26,8 @@ make test-image
 
 The image checks test the installed container with synthetic fixtures and
 disabled networking. See the [Docker guide](docs/docker.md) for the image layout.
+The exclusion-transition rehearsal also requires locally built compatible
+engine and publisher images. Set `ENGINE_IMAGE` and `IMAGE` to select them.
 
 ## Make a change
 
@@ -79,7 +82,7 @@ fails until they match the files.
 Check current upstream versions separately from the offline tests:
 
 ```sh
-.venv/bin/python tools/check_dependencies.py --node-major 24
+.venv/bin/python tools/check_dependencies.py --node-major 26
 ```
 
 That command uses the network and makes no changes. Record any compatibility

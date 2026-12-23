@@ -1,5 +1,6 @@
 """A policy binding candidate remains inside the verified held transaction."""
 
+import hashlib
 import io
 import json
 import os
@@ -49,9 +50,29 @@ class ExclusionTransitionTests(unittest.TestCase):
                 "outputs": [{"name": "files", "plugin": "wtf_adsb.files", "options": {"directory": "/feed"}}],
                 "synthetic": True,
             }
-            fixture.engine_config.write_bytes(exclusions._config_bytes(config))
+            old_policy = None
+            if getattr(self, "existing_policy", False):
+                address = (
+                    journal_fixtures.ADDRESS
+                    if self.existing_policy in {"selected", "selected_canonical"}
+                    else "fedcba"
+                )
+                old_policy = wire.canonical({"addresses": [address]}) + b"\n"
+                path = directory / "aircraft-exclusions.json"
+                path.write_bytes(old_policy)
+                path.chmod(0o600)
+                config["pipelines"][0]["input"]["options"]["aircraft_exclusions_file"] = (
+                    exclusions.DEFAULT_POLICY
+                )
+            raw_config = exclusions._config_bytes(config)
+            if old_policy is not None and self.existing_policy != "selected_canonical":
+                raw_config += b"\n# Existing operator comment.\n"
+            fixture.engine_config.write_bytes(raw_config)
             fixture.engine_config.chmod(0o600)
-            binding = wire.digest(exclusions._normal_binding(config["pipelines"][0]["input"]))
+            binding = exclusions._normal_binding(config["pipelines"][0]["input"])
+            if old_policy is not None:
+                binding = {"binding": binding, "exclusions_sha256": hashlib.sha256(old_policy).hexdigest()}
+            binding = wire.digest(binding)
             with closing(sqlite3.connect(fixture.source)) as database, database:
                 database.execute("INSERT INTO bindings VALUES (?,?)", ("inputs/native", binding))
             fixture.staged_producer.unlink()
@@ -70,7 +91,11 @@ class ExclusionTransitionTests(unittest.TestCase):
         exclusions.stage(
             self.fixture.source, self.fixture.engine_config, self.local.case, self.local.scope, self.bundle
         )
-        self.transaction = Path(self.local.install()["transaction"])
+        options = {}
+        if getattr(self, "with_archive", False):
+            archive, archive_stage = self.local.archive_fixture()
+            options = {"archive": archive, "archive_stage": archive_stage}
+        self.transaction = Path(self.local.install(**options)["transaction"])
         self.output_parent = self.fixture.root / "transition-output"
         self.output_parent.mkdir(mode=0o700)
         self.destination = self.output_parent / "held"

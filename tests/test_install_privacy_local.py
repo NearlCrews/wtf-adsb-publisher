@@ -13,7 +13,7 @@ import test_privacy_publisher as publisher_tests
 
 from tools import install_privacy_local as install
 from tools import stage_privacy_archive
-from wtf_adsb_publisher import cli, public_events
+from wtf_adsb_publisher import cli, public_events, wire
 
 RUNTIME_PREFLIGHT = install._runtime_preflight
 
@@ -187,6 +187,32 @@ class PrivacyLocalInstallTests(unittest.TestCase):
             self.assertTrue(install.resume(self.runner, transaction, verify_only=True)["held"])
         self.assertTrue(preflight.called)
         self.assertTrue(all(not call.kwargs for call in preflight.call_args_list))
+
+    def test_resume_refuses_a_transaction_changed_while_acquiring_locks(self):
+        result = self.install()
+        transaction = Path(result["transaction"])
+        record_path = transaction / "transaction.json"
+        original = install._locks
+
+        def change_after_lock(*args, **kwargs):
+            original(*args, **kwargs)
+            record = json.loads(record_path.read_text())
+            record["runtime_sha256"] = "0" * 64
+            install.jobs.private_json(record_path, record)
+
+        with patch.object(install, "_locks", side_effect=change_after_lock):
+            with self.assertRaisesRegex(ValueError, "changed while acquiring locks"):
+                install.resume(self.runner, transaction, verify_only=True)
+
+    def test_resume_refuses_a_nonstring_phase_without_a_type_error(self):
+        result = self.install()
+        transaction = Path(result["transaction"])
+        path = transaction / "transaction.json"
+        record = json.loads(path.read_text())
+        record["phase"] = []
+        install.jobs.private_json(path, record)
+        with self.assertRaisesRegex(ValueError, "Invalid privacy cutover transaction"):
+            install.resume(self.runner, transaction, verify_only=True)
 
     def archive_fixture(self):
         directory = self.root / "viewer-archive"
@@ -620,6 +646,7 @@ class PrivacyLocalInstallTests(unittest.TestCase):
                 return b""
             raise AssertionError(arguments)
 
+        evidence = {}
         with patch.object(install, "_command", side_effect=command):
             result = RUNTIME_PREFLIGHT(
                 self.runner,
@@ -631,11 +658,30 @@ class PrivacyLocalInstallTests(unittest.TestCase):
                 "native",
                 "wtf_adsb-collection",
                 "files",
+                capture=evidence,
             )
         self.assertRegex(result, r"^[0-9a-f]{64}$")
+        self.assertEqual(result, wire.digest(evidence))
+        self.assertIn("viewer", evidence)
         self.assertEqual(len(probes), 2)
         self.assertTrue(all("--read-only" in probe and "--network" in probe for probe in probes))
         self.assertTrue(all("privacy-cutover.hold" in probe[-1] for probe in probes))
+        original_config = config.read_bytes()
+        config.write_bytes(original_config + b"\n# Changed config bytes.\n")
+        with patch.object(install, "_command", side_effect=command):
+            changed = RUNTIME_PREFLIGHT(
+                self.runner,
+                self.root,
+                self.fixture.source,
+                journal,
+                identity,
+                self.fixture.feed,
+                "native",
+                "wtf_adsb-collection",
+                "files",
+            )
+        self.assertEqual(changed, wire.digest({**evidence, "engine_config": install._file_digest(config)}))
+        config.write_bytes(original_config)
         archive = self.root / "archive"
         archive.mkdir(mode=0o700)
         viewer["command"] += ["--archive", "/archive/writing.sqlite3", "--captured-at", "1791000000"]

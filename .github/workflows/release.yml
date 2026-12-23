@@ -79,6 +79,8 @@ jobs:
       - run: make test-ghost-swap-root
       - run: make image IMAGE="$IMAGE"
       - run: make test-image IMAGE="$IMAGE"
+      - run: docker build --target engine --tag wtf-adsb-engine:privacy-check .private/integration/wtf-adsb-engine
+      - run: make test-exclusion-transition ENGINE_IMAGE=wtf-adsb-engine:privacy-check IMAGE="$IMAGE"
       - name: Extract the image inventory
         run: |
           container="$(docker create "$IMAGE")"

@@ -60,3 +60,5 @@ jobs:
           WTF_ADSB_ENGINE_SOURCE: ${{ github.workspace }}/.private/integration/wtf-adsb-engine/src
       - run: make test-ghost-swap-root
       - run: make image-check IMAGE=wtf-adsb-publisher:check
+      - run: docker build --target engine --tag wtf-adsb-engine:privacy-check .private/integration/wtf-adsb-engine
+      - run: make test-exclusion-transition ENGINE_IMAGE=wtf-adsb-engine:privacy-check IMAGE=wtf-adsb-publisher:check

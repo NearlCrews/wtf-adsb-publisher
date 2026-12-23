@@ -493,10 +493,11 @@ and saved input binding. It does not install anything. An interruption can
 leave a private `.privacy-exclusion-check-*` directory beside the bundle.
 
 This only prepares a candidate. It does not change the live policy,
-configuration, checkpoint, or binding. The coordinated binding transition and
-hold release are not yet available. Do not install the files or start the
-engine using them; doing so would reject the saved input binding. A crash can
-leave a private `.privacy-exclusions-*` directory beside the destination.
+configuration, checkpoint, or binding. Do not install the files independently
+or start the engine using them; doing so would reject the saved input binding.
+The held transition below coordinates those files, but hold release is not yet
+available. A crash can leave a private `.privacy-exclusions-*` directory beside
+the destination.
 
 After the local privacy cutover has reached its held state, a separate producer
 candidate can be prepared using that transaction and the verified exclusion
@@ -526,6 +527,40 @@ Verification regenerates the candidate and compares its producer and receipt
 byte for byte while rechecking the held transaction and source inputs. It does
 not install the policy or producer. An interruption can leave a private
 `.privacy-transition-check-*` directory beside the candidate.
+
+## Install a held aircraft-exclusion transition
+
+With a version-three local cutover held, the engine and viewer stopped, and the
+publisher fenced, the verified exclusion bundle and producer candidate can be
+installed without releasing the case:
+
+```sh
+.venv/bin/python tools/install_privacy_exclusion_transition.py --jobs-config /private/config/jobs.json install --transaction /private/transactions/privacy-cutover-TRANSACTION_ID --bundle /private/exclusion-staging --candidate /private/transition-staging
+```
+
+The command rechecks the holds, runtime, candidate, existing state, and mounts.
+It writes a private `exclusion-transition.json` journal in the transaction,
+then installs the policy, configuration, and held producer in order. It keeps
+the original local transaction unchanged, so held Ghost and site operations
+remain bound to the same transaction. The previous configuration, an existing
+policy if it changed, and the previous held producer remain in private
+`.privacy-binding-*` files. The original privacy quarantines also remain.
+Retain the exclusion bundle and producer candidate for recovery. A crash can
+also leave a private `.privacy-binding-plan-*` temporary file in the
+transaction directory.
+
+If interrupted, keep all holds and services stopped, then resume the transition:
+
+```sh
+.venv/bin/python tools/install_privacy_exclusion_transition.py --jobs-config /private/config/jobs.json resume --transaction /private/transactions/privacy-cutover-TRANSACTION_ID
+```
+
+The regular local cutover resume refuses an unfinished exclusion transition.
+After this transition reaches its held state, that command verifies the new
+binding alongside the original transaction. A missing hold, changed input,
+unexpected mount, or ambiguous exchange stops recovery. This stage does not
+activate the engine, retire quarantines or backups, or prove erasure. The full
+release procedure remains incomplete; do not use it for a live privacy case.
 
 ## Stage a publisher ledger for privacy removal
 
