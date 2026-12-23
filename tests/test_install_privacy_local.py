@@ -12,6 +12,7 @@ import test_privacy_journal as journal_tests
 import test_privacy_publisher as publisher_tests
 
 from tools import install_privacy_local as install
+from tools import stage_privacy_archive
 from wtf_adsb_publisher import cli, public_events
 
 RUNTIME_PREFLIGHT = install._runtime_preflight
@@ -53,6 +54,25 @@ class ViewerRuntimeTests(unittest.TestCase):
         ):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 install._viewer_runtime(value)
+
+    def test_archive_requires_an_unambiguous_read_only_bind_mount(self):
+        mount = {"target": "/archive", "type": "bind", "source": "/private/archive", "read_only": True}
+        self.assertEqual(
+            install._viewer_archive(
+                install._viewer_runtime({"command": ["serve", "--archive=/archive/a.db"], "volumes": [mount]})
+            ),
+            Path("/private/archive/a.db"),
+        )
+        for command, volumes in (
+            (["serve", "--archive", "/archive/a.db", "--archive=/archive/b.db"], [mount]),
+            (["serve", "--arch=/archive/a.db"], [mount]),
+            (["serve", "--config", "/config/receiver.toml", "--config=/other.toml"], [mount]),
+            (["serve", "--archive", "relative"], [mount]),
+            (["serve", "--archive", "/archive/a.db"], [{**mount, "read_only": False}]),
+            (["serve", "--archive", "/archive/a.db"], []),
+        ):
+            with self.subTest(command=command, volumes=volumes), self.assertRaises(ValueError):
+                install._viewer_archive(install._viewer_runtime({"command": command, "volumes": volumes}))
 
 
 class PrivacyLocalInstallTests(unittest.TestCase):
@@ -121,7 +141,7 @@ class PrivacyLocalInstallTests(unittest.TestCase):
         self.assertEqual(result["components"], 5)
         transaction = Path(result["transaction"])
         record = json.loads((transaction / "transaction.json").read_text())
-        self.assertEqual(record["version"], 2)
+        self.assertEqual(record["version"], 3)
         self.assertEqual(record["phase"], "held")
         for item in record["targets"]:
             scratch = Path(item["scratch"])
@@ -155,6 +175,146 @@ class PrivacyLocalInstallTests(unittest.TestCase):
             self.assertTrue(install.resume(self.runner, transaction, verify_only=True)["held"])
         self.assertTrue(preflight.called)
         self.assertTrue(all(call.kwargs == {"legacy": True} for call in preflight.call_args_list))
+
+    def test_version_two_transaction_keeps_its_existing_runtime_check(self):
+        result = self.install()
+        transaction = Path(result["transaction"])
+        transaction_file = transaction / "transaction.json"
+        record = json.loads(transaction_file.read_text())
+        record["version"] = 2
+        public_events.write_json_atomic(transaction_file, record, private=True)
+        with patch.object(install, "_runtime_preflight", return_value="a" * 64) as preflight:
+            self.assertTrue(install.resume(self.runner, transaction, verify_only=True)["held"])
+        self.assertTrue(preflight.called)
+        self.assertTrue(all(not call.kwargs for call in preflight.call_args_list))
+
+    def archive_fixture(self):
+        directory = self.root / "viewer-archive"
+        directory.mkdir(mode=0o700)
+        archive = directory / "writing.sqlite3"
+        with closing(sqlite3.connect(self.fixture.journal)) as source:
+            with closing(sqlite3.connect(archive)) as copy:
+                source.backup(copy)
+        archive.chmod(0o600)
+        staged = self.root / "viewer-archive-stage"
+        stage_privacy_archive.stage(
+            archive,
+            staged,
+            [self.fixture.target],
+            [journal_tests.MARKER],
+            [journal_tests.ADDRESS],
+            journal_tests.PIPELINE,
+            journal_tests.DETECTOR,
+        )
+        return archive, staged
+
+    def test_installs_held_archive_and_resumes_after_its_exchange(self):
+        archive, staged = self.archive_fixture()
+        before = archive.read_bytes()
+        real = install._exchange
+        calls = 0
+
+        def interrupt_after_archive(left, right):
+            nonlocal calls
+            real(left, right)
+            calls += 1
+            if calls == 6:
+                raise RuntimeError("synthetic interruption")
+
+        with (
+            patch.object(install, "_exchange", side_effect=interrupt_after_archive),
+            self.assertRaises(RuntimeError),
+        ):
+            self.install(archive=archive, archive_stage=staged)
+        (transaction,) = self.transactions.glob("privacy-cutover-*")
+        record = json.loads((transaction / "transaction.json").read_text())
+        self.assertEqual(record["targets"][-1]["name"], "archive")
+        self.assertEqual(Path(record["targets"][-1]["scratch"]).read_bytes(), before)
+        self.assertTrue(install.resume(self.runner, transaction)["held"])
+        self.assertEqual(install.resume(self.runner, transaction, verify_only=True)["components"], 6)
+        with closing(sqlite3.connect(archive)) as db:
+            self.assertEqual(db.execute("SELECT hex FROM events").fetchall(), [(journal_tests.OTHER,)])
+            self.assertEqual(db.execute("SELECT held FROM privacy_staging").fetchall(), [(1,)])
+
+    def test_archive_changed_after_staging_refuses_without_installing(self):
+        archive, staged = self.archive_fixture()
+        with closing(sqlite3.connect(archive)) as db, db:
+            db.execute("UPDATE coverage SET polls='3'")
+        with self.assertRaisesRegex(ValueError, "archive does not match"):
+            self.install(archive=archive, archive_stage=staged)
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+
+    def test_archive_with_case_data_is_refused_even_if_its_receipt_was_updated(self):
+        archive, staged = self.archive_fixture()
+        staged_archive = staged / "archive.sqlite3"
+        with closing(sqlite3.connect(staged_archive)) as db, db:
+            db.execute(
+                "UPDATE events SET evidence=? WHERE hex=?", (journal_tests.MARKER, journal_tests.OTHER)
+            )
+        receipt_path = staged / "receipt.json"
+        receipt = json.loads(receipt_path.read_text())
+        receipt["archive_sha256"] = install._file_digest(staged_archive)
+        public_events.write_json_atomic(receipt_path, receipt, private=True)
+        with self.assertRaisesRegex(ValueError, "archive contains case references"):
+            self.install(archive=archive, archive_stage=staged)
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+
+    def test_archive_with_unrelated_data_removed_is_refused_even_with_updated_receipt(self):
+        archive, staged = self.archive_fixture()
+        staged_archive = staged / "archive.sqlite3"
+        with closing(sqlite3.connect(staged_archive)) as db, db:
+            db.execute("DELETE FROM events WHERE hex=?", (journal_tests.OTHER,))
+        receipt_path = staged / "receipt.json"
+        receipt = json.loads(receipt_path.read_text())
+        receipt["archive_sha256"] = install._file_digest(staged_archive)
+        public_events.write_json_atomic(receipt_path, receipt, private=True)
+        with self.assertRaisesRegex(ValueError, "archive does not match"):
+            self.install(archive=archive, archive_stage=staged)
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+
+    def test_archive_changed_after_validation_is_not_installed(self):
+        archive, staged = self.archive_fixture()
+        real = install._validate
+
+        def modify_after_validation(*args, **kwargs):
+            result = real(*args, **kwargs)
+            with closing(sqlite3.connect(staged / "archive.sqlite3")) as db, db:
+                db.execute("UPDATE coverage SET polls='9'")
+            return result
+
+        with patch.object(install, "_validate", side_effect=modify_after_validation):
+            with self.assertRaisesRegex(ValueError, "archive changed after verification"):
+                self.install(archive=archive, archive_stage=staged)
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+
+    def test_archive_and_stage_must_be_supplied_together(self):
+        archive, staged = self.archive_fixture()
+        for options in ({"archive": archive}, {"archive_stage": staged}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "provided together"):
+                self.install(**options)
+
+    def test_archive_is_locked_against_sqlite_writers_during_cutover(self):
+        archive, staged = self.archive_fixture()
+        observed = []
+
+        def verify_lock(_transaction):
+            with closing(sqlite3.connect(archive, timeout=0)) as other:
+                with self.assertRaises(sqlite3.OperationalError):
+                    other.execute("UPDATE coverage SET polls='9'")
+            observed.append(True)
+
+        self.install(archive=archive, archive_stage=staged, on_transaction=verify_lock)
+        self.assertEqual(observed, [True])
+
+    def test_archive_with_wal_mode_is_refused_before_installing(self):
+        archive, staged = self.archive_fixture()
+        with closing(sqlite3.connect(archive)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        for suffix in ("-wal", "-shm"):
+            archive.with_name(archive.name + suffix).unlink(missing_ok=True)
+        with self.assertRaisesRegex(ValueError, "delete journal mode"):
+            self.install(archive=archive, archive_stage=staged)
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
 
     def test_interruption_after_each_atomic_exchange_resumes_forward(self):
         for interrupted_at in range(1, 6):
@@ -496,6 +656,11 @@ class PrivacyLocalInstallTests(unittest.TestCase):
         with patch.object(install, "_command", side_effect=command):
             with_archive = RUNTIME_PREFLIGHT(*arguments)
             self.assertNotEqual(with_archive, result)
+            with self.assertRaisesRegex(ValueError, "archive differs"):
+                RUNTIME_PREFLIGHT(*arguments, expected_archive=None)
+            self.assertEqual(
+                RUNTIME_PREFLIGHT(*arguments, expected_archive=archive / "writing.sqlite3"), with_archive
+            )
             viewer["volumes"].reverse()
             self.assertEqual(RUNTIME_PREFLIGHT(*arguments), with_archive)
             alternate = self.root / "alternate-archive"

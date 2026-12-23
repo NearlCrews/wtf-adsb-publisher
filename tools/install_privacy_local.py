@@ -27,6 +27,7 @@ if not __package__:
 
 from tools import (
     privacy_inventory,
+    stage_privacy_archive,
     stage_privacy_inbox,
     stage_privacy_journal,
     stage_privacy_ledger,
@@ -39,6 +40,7 @@ from wtf_adsb_publisher import cli, wire
 
 StageError = stage_privacy_inbox.StageError
 NAMES = ("producer", "journal", "identity", "feed", "state")
+UNSPECIFIED_ARCHIVE = object()
 TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -176,6 +178,44 @@ def _viewer_runtime(viewer):
     return {"command": command, "mounts": sorted(mounts, key=lambda item: item["target"])}
 
 
+def _viewer_archive(viewer_runtime):
+    """Resolve a supported archive argument through the viewer's bind mounts."""
+    command = viewer_runtime["command"]
+    allowed = {"--config", "--pipeline", "--archive", "--captured-at", "--host", "--port", "--map-url"}
+    options = {}
+    index = 1
+    while index < len(command):
+        option, separator, value = command[index].partition("=")
+        if option not in allowed or option in options:
+            raise StageError("Viewer command has unsupported or duplicate arguments")
+        if not separator:
+            index += 1
+            if index >= len(command) or command[index].startswith("--"):
+                raise StageError("Viewer command has unsupported or duplicate arguments")
+            value = command[index]
+        if not value:
+            raise StageError("Viewer command has unsupported or duplicate arguments")
+        options[option] = value
+        index += 1
+    if "--archive" not in options:
+        return None
+    archive = options["--archive"]
+    if not archive.startswith("/") or ".." in Path(archive).parts:
+        raise StageError("Viewer archive argument is invalid")
+    archive = Path(archive)
+    mounts = []
+    for item in viewer_runtime["mounts"]:
+        target = Path(item["target"])
+        if target == archive or target in archive.parents:
+            mounts.append((len(target.parts), item, target))
+    if not mounts:
+        raise StageError("Viewer archive is not on a supported bind mount")
+    _, mount, target = max(mounts, key=lambda item: item[0])
+    if mount["type"] != "bind" or mount.get("read_only", False) is not True:
+        raise StageError("Viewer archive must use a read-only bind mount")
+    return Path(mount["source"]) / archive.relative_to(target)
+
+
 def _runtime_preflight(
     runner,
     compose_directory,
@@ -188,6 +228,7 @@ def _runtime_preflight(
     output_name,
     *,
     legacy=False,
+    expected_archive=UNSPECIFIED_ARCHIVE,
 ):
     """Verify the stopped services, configured mounts, and actual image guards."""
     if (
@@ -216,6 +257,10 @@ def _runtime_preflight(
         raise StageError("Engine service does not use the supported configuration")
     viewer = services["discoveries"]
     viewer_runtime = None if legacy else _viewer_runtime(viewer)
+    if expected_archive is not UNSPECIFIED_ARCHIVE:
+        actual_archive = _viewer_archive(viewer_runtime)
+        if actual_archive != expected_archive:
+            raise StageError("Viewer archive differs from the privacy cutover target")
     viewer_mounts = {item.get("target"): item for item in viewer.get("volumes", [])}
     if (
         viewer.get("entrypoint") is not None
@@ -430,7 +475,7 @@ def _check_space(destinations, sources, transaction_parent):
     required = {}
     for index, (target, source) in enumerate(zip(destinations, sources, strict=True)):
         device = target.parent.stat().st_dev
-        if index < 3:
+        if index < 3 or index >= len(NAMES):
             stage_privacy_producer._private_file(source)
             size = source.stat().st_size
         else:
@@ -440,7 +485,8 @@ def _check_space(destinations, sources, transaction_parent):
         required[device] = path, total + size
     device = transaction_parent.stat().st_dev
     path, total = required.get(device, (transaction_parent, 0))
-    required[device] = path, total + max(target.stat().st_size for target in destinations[:3])
+    file_targets = destinations[:3] + destinations[len(NAMES) :]
+    required[device] = path, total + max(target.stat().st_size for target in file_targets)
     if any(shutil.disk_usage(path).free < total + 1024**3 for path, total in required.values()):
         raise StageError("Insufficient space for privacy cutover and recovery")
 
@@ -543,6 +589,9 @@ def _validate(
     detector,
     output_name,
     temporary,
+    *,
+    archive=None,
+    archive_stage=None,
 ):
     state = Path(runner.config["publisher_state_directory"]).absolute()
     hold = Path(runner.config["activation_hold"]).absolute()
@@ -631,9 +680,72 @@ def _validate(
             raise StageError("The staged components have different stream generations")
         findings, groups, _, _ = stage_privacy_ledger._history(original, set(ids))
         identifiers = sorted(set(ids) | set(addresses) | findings | groups)
-    _scan_remaining_engine_state(producer.parent, {producer, journal, identity}, terms, identifiers)
+    excluded = {producer, journal, identity}
+    if archive is not None:
+        _validate_archive(
+            archive, archive_stage, ids, terms, addresses, identifiers, pipeline, detector, temporary
+        )
+        excluded.add(archive)
+    _scan_remaining_engine_state(producer.parent, excluded, terms, identifiers)
     _verify_feed(feed, producer, inbox, receipt, output_name)
     return state, hold
+
+
+def _validate_archive(
+    archive, archive_stage, ids, terms, addresses, identifiers, pipeline, detector, temporary
+):
+    if len(identifiers) > stage_privacy_publisher.MAX_SCAN_IDENTIFIERS:
+        raise StageError("Archive privacy scope exceeds the scan limit")
+    stage_privacy_producer._private_file(archive)
+    stage_privacy_publisher._private_directory(archive_stage)
+    if {path.name for path in archive_stage.iterdir()} != {"archive.sqlite3", "receipt.json"}:
+        raise StageError("Invalid staged archive inventory")
+    staged = archive_stage / "archive.sqlite3"
+    stage_privacy_producer._private_file(staged)
+    stage_privacy_inbox._check_sidecars(staged)
+    receipt = stage_privacy_publisher._read_json(archive_stage / "receipt.json")
+    if (
+        not isinstance(receipt, dict)
+        or set(receipt)
+        != {
+            "version",
+            "held",
+            "case_scope_sha256",
+            "source_archive_snapshot_sha256",
+            "archive_sha256",
+            "addresses",
+            "archive_events_removed",
+        }
+        or type(receipt["version"]) is not int
+        or receipt["version"] != 1
+        or receipt["held"] is not True
+        or type(receipt["addresses"]) is not int
+        or receipt["addresses"] != len(addresses)
+        or type(receipt["archive_events_removed"]) is not int
+        or not 0 <= receipt["archive_events_removed"] <= stage_privacy_journal.MAX_IDENTITY_ROWS
+        or receipt["case_scope_sha256"]
+        != stage_privacy_journal._case_digest(ids, terms, addresses, pipeline, detector)
+        or receipt["archive_sha256"] != _file_digest(staged)
+    ):
+        raise StageError("Staged archive does not match the case or source")
+    with closing(sqlite3.connect(staged.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        stage_privacy_archive._schema(db, held=True)
+        if db.execute("PRAGMA quick_check").fetchall() != [("ok",)] or db.execute(
+            "SELECT held FROM privacy_staging"
+        ).fetchall() != [(1,)]:
+            raise StageError("The staged archive is not held")
+    for scan in (terms, addresses):
+        report = privacy_inventory.inventory([archive_stage], scan)
+        if report["matches"] or report["unresolved"]:
+            raise StageError("Staged archive contains case references or unresolved content")
+    for path in (staged, archive_stage / "receipt.json"):
+        stage_privacy_replacement._scan_ids(path, identifiers)
+    verified = temporary / "archive-verified"
+    stage_privacy_archive.stage(archive, verified, ids, terms, addresses, pipeline, detector)
+    if receipt != stage_privacy_publisher._read_json(verified / "receipt.json") or _file_digest(
+        staged
+    ) != _file_digest(verified / "archive.sqlite3"):
+        raise StageError("Staged archive does not match the case or source")
 
 
 def _sync(path):
@@ -703,7 +815,7 @@ def _remove_scratch(path, kind):
     _sync(path.parent)
 
 
-def _locks(stack, runner, producer):
+def _locks(stack, runner, producer, archive=None):
     stack.enter_context(stage_privacy_producer._engine_lock(producer))
     stack.enter_context(jobs.locked(runner.directory / "launch.lock"))
     for role in jobs.ROLES:
@@ -716,10 +828,23 @@ def _locks(stack, runner, producer):
             Path(runner.config["publisher_state_directory"]) / "inbox.sqlite3"
         )
     )
+    if archive is not None:
+        stage_privacy_archive._check_source(archive)
+        db = stack.enter_context(closing(sqlite3.connect(archive.as_uri() + "?mode=rw", uri=True, timeout=0)))
+        db.execute("PRAGMA trusted_schema=OFF")
+        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+            raise StageError("Viewer archive must use the SQLite delete journal mode")
+        db.execute("BEGIN EXCLUSIVE")
+        stage_privacy_inbox._check_sidecars(archive)
 
 
 def _runtime_for_record(runner, record):
     targets = record["targets"]
+    options = {}
+    if record["version"] == 1:
+        options["legacy"] = True
+    elif record["version"] == 3:
+        options["expected_archive"] = Path(targets[5]["live"]) if len(targets) == 6 else None
     return _runtime_preflight(
         runner,
         Path(record["compose_directory"]),
@@ -727,7 +852,7 @@ def _runtime_for_record(runner, record):
         record["pipeline"],
         record["detector"],
         record["output_name"],
-        **({"legacy": True} if record["version"] == 1 else {}),
+        **options,
     )
 
 
@@ -806,8 +931,14 @@ def install(
     transaction_parent,
     compose_directory,
     *,
+    archive=None,
+    archive_stage=None,
     on_transaction=None,
 ):
+    if (archive is None) != (archive_stage is None):
+        raise StageError("The viewer archive and staged archive must be provided together")
+    if archive is not None:
+        archive, archive_stage = Path(archive).absolute(), Path(archive_stage).absolute()
     (
         producer,
         staged_producer,
@@ -849,6 +980,7 @@ def install(
             scope,
             transaction_parent,
             compose_directory,
+            *((archive, archive_stage) if archive is not None else ()),
         )
     ):
         raise StageError("Privacy cutover paths must not contain parent traversal")
@@ -871,14 +1003,14 @@ def install(
     ):
         raise StageError("Invalid engine pipeline, detector, or output name")
     stage_privacy_publisher._private_directory(transaction_parent)
-    destinations = (producer, journal, identity, feed, state)
+    destinations = (producer, journal, identity, feed, state) + ((archive,) if archive is not None else ())
     sources = (
         staged_producer,
         journal_stage / "journal.sqlite3",
         journal_stage / "identities.sqlite3",
         bundle / "feed",
         bundle / "state",
-    )
+    ) + ((archive_stage / "archive.sqlite3",) if archive_stage is not None else ())
     if any(
         left == right or left in right.parents or right in left.parents
         for i, left in enumerate(destinations)
@@ -902,13 +1034,22 @@ def install(
         raise StageError("Privacy case files overlap live targets")
     if any(
         transaction_parent == root or transaction_parent in root.parents or root in transaction_parent.parents
-        for root in (journal_stage, bundle)
+        for root in (journal_stage, bundle) + ((archive_stage,) if archive_stage is not None else ())
     ):
         raise StageError("Transaction directory overlaps staged data")
     with ExitStack() as stack:
-        _locks(stack, runner, producer)
+        _locks(stack, runner, producer, archive)
         runtime_digest = _runtime_preflight(
-            runner, compose_directory, producer, journal, identity, feed, pipeline, detector, output_name
+            runner,
+            compose_directory,
+            producer,
+            journal,
+            identity,
+            feed,
+            pipeline,
+            detector,
+            output_name,
+            expected_archive=archive,
         )
         evidence = [
             {"name": name, "path": str(path), "sha256": _file_digest(path)}
@@ -920,6 +1061,11 @@ def install(
                 ("ghost_ownership", bundle / "ghost-ownership.json"),
             )
         ]
+        if archive_stage is not None:
+            receipt = archive_stage / "receipt.json"
+            evidence.append(
+                {"name": "archive_receipt", "path": str(receipt), "sha256": _file_digest(receipt)}
+            )
         _check_space(destinations, sources, transaction_parent)
         with tempfile.TemporaryDirectory(prefix=".privacy-verify-", dir=transaction_parent) as work:
             _validate(
@@ -937,7 +1083,15 @@ def install(
                 detector,
                 output_name,
                 Path(work),
+                archive=archive,
+                archive_stage=archive_stage,
             )
+        _verify_evidence({"evidence": evidence})
+        expected_archive_digest = (
+            stage_privacy_publisher._read_json(archive_stage / "receipt.json")["archive_sha256"]
+            if archive_stage is not None
+            else None
+        )
         for _ in range(10):
             token = uuid.uuid4().hex
             transaction = transaction_parent / ("privacy-cutover-" + token)
@@ -948,12 +1102,15 @@ def install(
         transaction.mkdir(mode=0o700)
         _sync(transaction_parent)
         targets = []
-        for name, live, source in zip(NAMES, destinations, sources, strict=True):
+        names = NAMES + (("archive",) if archive is not None else ())
+        for name, live, source in zip(names, destinations, sources, strict=True):
             kind = "tree" if name in {"feed", "state"} else "file"
             scratch = live.parent / (".privacy-local-" + token + "-" + name)
             if _exists(scratch):
                 raise StageError("A privacy quarantine path already exists")
             before, after = _digest(live, kind), _digest(source, kind)
+            if name == "archive" and after != expected_archive_digest:
+                raise StageError("Staged archive changed after verification")
             if before == after:
                 raise StageError("A privacy replacement is identical to its source")
             targets.append(
@@ -968,7 +1125,7 @@ def install(
                 }
             )
         record = {
-            "version": 2,
+            "version": 3,
             "token": token,
             "phase": "installing",
             "activation_hold_sha256": _file_digest(hold),
@@ -1009,15 +1166,16 @@ def resume(runner, transaction, *, verify_only=False):
             "evidence",
         }
         or type(record["version"]) is not int
-        or record["version"] not in {1, 2}
+        or record["version"] not in {1, 2, 3}
         or not isinstance(record["token"], str)
         or not TOKEN.fullmatch(record["token"])
         or transaction.name != "privacy-cutover-" + record["token"]
         or record["phase"] not in {"installing", "held"}
         or not isinstance(record["targets"], list)
-        or len(record["targets"]) != len(NAMES)
+        or len(record["targets"]) not in {len(NAMES), len(NAMES) + 1}
         or any(not isinstance(item, dict) for item in record["targets"])
-        or [item.get("name") for item in record["targets"]] != list(NAMES)
+        or [item.get("name") for item in record["targets"]] not in (list(NAMES), [*NAMES, "archive"])
+        or (record["version"] < 3 and len(record["targets"]) != len(NAMES))
         or any(
             not isinstance(record[key], str)
             for key in ("activation_hold_sha256", "runtime_sha256", "engine_marker", "compose_directory")
@@ -1031,10 +1189,11 @@ def resume(runner, transaction, *, verify_only=False):
             for key in ("pipeline", "detector", "output_name")
         )
         or not isinstance(record["evidence"], list)
-        or len(record["evidence"]) != 5
+        or len(record["evidence"]) != len(record["targets"])
         or any(not isinstance(item, dict) for item in record["evidence"])
         or [item.get("name") for item in record["evidence"]]
         != ["case", "scope", "journal_receipt", "bundle_receipt", "ghost_ownership"]
+        + (["archive_receipt"] if len(record["targets"]) > len(NAMES) else [])
     ):
         raise StageError("Invalid privacy cutover transaction")
     for item in record["targets"]:
@@ -1068,15 +1227,21 @@ def resume(runner, transaction, *, verify_only=False):
         or Path(record["evidence"][3]["path"]) != Path(record["targets"][4]["source"]).parent / "receipt.json"
         or Path(record["evidence"][4]["path"])
         != Path(record["targets"][4]["source"]).parent / "ghost-ownership.json"
+        or (
+            len(record["targets"]) > len(NAMES)
+            and Path(record["evidence"][5]["path"])
+            != Path(record["targets"][5]["source"]).parent / "receipt.json"
+        )
     ):
         raise StageError("Privacy cutover receipts do not match the staged components")
     producer = Path(record["targets"][0]["live"])
-    if record["engine_marker"] != str(producer.parent / "privacy-cutover.hold") or record["targets"][-1][
+    if record["engine_marker"] != str(producer.parent / "privacy-cutover.hold") or record["targets"][4][
         "live"
     ] != str(Path(runner.config["publisher_state_directory"]).absolute()):
         raise StageError("Privacy cutover transaction does not match the configured state")
     with ExitStack() as stack:
-        _locks(stack, runner, producer)
+        archive = Path(record["targets"][5]["live"]) if len(record["targets"]) > len(NAMES) else None
+        _locks(stack, runner, producer, archive)
         if _runtime_for_record(runner, record) != record["runtime_sha256"]:
             raise StageError("The privacy cutover runtime changed")
         if verify_only and record["phase"] != "held":
@@ -1106,6 +1271,8 @@ def main():
     prepare.add_argument("--pipeline", required=True)
     prepare.add_argument("--detector", required=True)
     prepare.add_argument("--output-name", required=True)
+    prepare.add_argument("--archive", type=Path)
+    prepare.add_argument("--archive-stage", type=Path)
     recover = commands.add_parser("resume")
     recover.add_argument("--transaction", type=Path, required=True)
     args = parser.parse_args()
@@ -1138,6 +1305,8 @@ def main():
             args.output_name,
             args.transaction_parent,
             args.compose_directory,
+            archive=args.archive,
+            archive_stage=args.archive_stage,
             on_transaction=announce,
         )
     print(json.dumps(result, sort_keys=True))

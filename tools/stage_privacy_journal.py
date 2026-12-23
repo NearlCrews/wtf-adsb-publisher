@@ -364,9 +364,7 @@ def _groups(producer, journal, identity, selected, addresses, pipeline, detector
     return source, target_groups, selected_findings
 
 
-def _remove(journal, identity, groups, findings, addresses):
-    tables = _schema(journal, JOURNAL, OPTIONAL)
-    _schema(identity, IDENTITY)
+def _remove_journal(journal, addresses, tables, *, require_selected):
     journal.execute("CREATE TEMP TABLE privacy_addresses(value TEXT PRIMARY KEY)")
     journal.executemany("INSERT INTO privacy_addresses VALUES (?)", [(value,) for value in addresses])
     journal.execute("CREATE TEMP TABLE privacy_events(value INTEGER PRIMARY KEY)")
@@ -376,7 +374,7 @@ def _remove(journal, identity, groups, findings, addresses):
     event_count = journal.execute("SELECT COUNT(*) FROM privacy_events").fetchone()[0]
     if event_count > MAX_IDENTITY_ROWS:
         raise StageError("Journal event count exceeds the safety limit")
-    if not event_count and not findings:
+    if not event_count and require_selected:
         raise StageError("No selected address is present in the journal or identities")
     for name in ("event_reviews", "replay_pattern_fingerprints"):
         if (
@@ -397,6 +395,13 @@ def _remove(journal, identity, groups, findings, addresses):
     # These are derived caches. The collector rebuilds them from the retained
     # daily and sample rows; preserving them would carry the removed subject.
     journal.execute("DELETE FROM meta WHERE key IN ('baseline','first_sighting_baseline')")
+    return event_count
+
+
+def _remove(journal, identity, groups, findings, addresses):
+    tables = _schema(journal, JOURNAL, OPTIONAL)
+    _schema(identity, IDENTITY)
+    event_count = _remove_journal(journal, addresses, tables, require_selected=not findings)
     identity.execute("CREATE TEMP TABLE privacy_groups(value TEXT PRIMARY KEY)")
     identity.executemany("INSERT INTO privacy_groups VALUES (?)", [(value,) for value in groups])
     identity.execute("CREATE TEMP TABLE privacy_findings(value TEXT PRIMARY KEY)")

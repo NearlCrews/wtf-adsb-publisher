@@ -7,6 +7,8 @@ versions, and evidence contract versions are tracked separately.
 
 ### Added
 
+- Held privacy staging and recoverable local cutover for the current and older
+  saved-writing journal schemas, with case-scoped checks and source verification.
 - A held aircraft-exclusion preparation command that preserves existing
   exclusions and records the proposed engine input binding. Activation and
   coordinated privacy erasure remain incomplete.

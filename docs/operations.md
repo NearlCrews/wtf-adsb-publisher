@@ -429,6 +429,33 @@ coordinated handling and independent verification.
 Exclusions on built-in inputs do not cover third-party inputs or receiver-side
 copies.
 
+## Stage a saved-writing archive for privacy removal
+
+`tools/stage_privacy_archive.py` prepares a held replacement for a viewer's
+saved-writing journal using the same case, whole-address scope, pipeline, and
+detector as the active journal. The source and its parent must be private and
+owned by the operator. The source must use SQLite delete journal mode, have no
+sidecars or other hard links, and the new destination must be outside its
+directory. The command accepts the current journal schema and the older
+saved-writing schema; it refuses unknown schemas.
+
+```sh
+.venv/bin/python tools/stage_privacy_archive.py --archive /private/writing/archive.sqlite3 --case /private/case/case.json --scope /private/case/scope.json --pipeline native --detector wtf_adsb-collection --destination /private/archive-staging
+```
+
+The tool copies a read-only snapshot, removes rows for the scoped addresses and
+their linked events, clears derived baselines, vacuums the result, and scans it
+for the supplied case terms and identifiers. It checks that the source has not
+changed and leaves it in place. The private receipt binds the case scope and a
+SQLite backup snapshot of the source; its source digest is not necessarily the
+digest of the original database file. The replacement and receipt remain held.
+SQLite temporary files and filesystem blocks can retain sensitive data.
+
+This stage does not install the archive, remove the original, clean other
+copies, or prove erasure. The local cutover can exchange the staged archive
+under a hold, but the coordinated release procedure is incomplete. Do not use
+these intermediate phases for a live privacy case.
+
 ## Stage aircraft exclusions for a privacy case
 
 `tools/stage_privacy_exclusions.py` prepares a private policy and engine
@@ -580,9 +607,9 @@ outside this bundle. This operation alone does not complete privacy erasure.
 ## Install held local privacy replacements
 
 `tools/install_privacy_local.py` can install the held local producer, journal,
-identity, feed, and publisher state as one recoverable cutover. This does not
-activate them. Use current engine and publisher images with privacy cutover
-holds, and restage any journal or publisher bundle made with older receipt
+identity, feed, publisher state, and any configured viewer archive as one
+recoverable cutover. This does not activate them. Use current engine and
+publisher images with privacy cutover holds, and restage any journal or publisher bundle made with older receipt
 versions. Fence and drain publisher jobs, stop the engine and private viewer,
 and inventory every other consumer of the feed and state. Stop any other writer
 or reader that cannot tolerate the held generation. The tool detects running
@@ -600,6 +627,17 @@ uses private paths and an existing private transaction parent:
 ```sh
 .venv/bin/python tools/install_privacy_local.py --jobs-config /private/config/jobs.json install --producer /private/engine-state/engine.sqlite3 --staged-producer /private/producer-staging/engine.sqlite3 --journal /private/engine-state/plugins/native/receiver/journal.sqlite3 --identity /private/engine-state/plugins/native/wtf_adsb-collection/identities.sqlite3 --journal-stage /private/journal-staging --bundle /private/bundles/case-001 --feed /private/feed --case /private/case/case.json --scope /private/case/scope.json --pipeline native --detector wtf_adsb-collection --output-name publisher --transaction-parent /private/transactions --compose-directory /opt/docker-compose/adsb
 ```
+
+If the viewer has an archive, append `--archive /private/writing/archive.sqlite3
+--archive-stage /private/archive-staging`, using its actual host path and held
+stage. Both are required together. The command locks the archive against other
+SQLite writers and verifies that the host file is
+the one mounted read-only at the viewer's archive argument, and refuses to
+start a new cutover if the archive is missing or mismatched. It regenerates
+the stage from the source and compares it before exchanging anything; the
+transaction filesystem needs space for that verification. Stop non-SQLite
+writers separately. Transactions created
+by earlier versions retain their original recovery checks.
 
 The tool drains the configured publisher jobs and locks the engine and job
 state. It verifies the case and source snapshot bindings, complete staged
@@ -627,10 +665,9 @@ The resume operation checks the holds, runtime, target identities, and
 quarantines, and proceeds forward. A missing hold after any exchange, changed
 target, changed replacement, changed runtime, or ambiguous quarantine stops
 recovery. Do not remove the cutover holds, start the engine or viewer, or resume
-publishing. The viewer's saved-writing archive, Ghost, static releases,
-exclusion policy, all consumers, quarantined originals, backups, and external
-copies still need coordinated handling. This
-step neither deletes those copies nor proves erasure.
+publishing. Ghost, static releases, exclusion policy, all consumers,
+quarantined originals, backups, and external copies still need coordinated
+handling. This step neither deletes those copies nor proves erasure.
 
 ## Assess a Ghost inventory for a privacy case
 
