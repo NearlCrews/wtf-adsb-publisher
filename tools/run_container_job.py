@@ -87,6 +87,11 @@ def held(path):
     return True
 
 
+def fenced(activation_hold):
+    path = Path(activation_hold)
+    return held(path) or held(path.with_name("privacy-cutover.hold"))
+
+
 def load_config(path):
     config = read_json(path)
     required = {
@@ -322,7 +327,7 @@ class Runner:
                     raise JobError("Pending follow-up does not match a successful weekly receipt")
                 if receipt.get("follow_up_pending"):
                     with locked(self.directory / "launch.lock", wait=True):
-                        if held(self.config["activation_hold"]) or held(self.intent_path("publish")):
+                        if fenced(self.config["activation_hold"]) or held(self.intent_path("publish")):
                             return
                         if not self.docker.follow_up():
                             return
@@ -393,7 +398,7 @@ class Runner:
                 if reconcile_only:
                     return None
                 with locked(self.directory / "launch.lock", wait=True):
-                    if held(self.config["activation_hold"]):
+                    if fenced(self.config["activation_hold"]):
                         raise Busy("New publisher launches are fenced")
                     image, signature = self.signature()
                     intent = {
@@ -409,7 +414,7 @@ class Runner:
                     }
                     if self.signature() != (image, signature):
                         raise JobError("Job configuration changed during launch preparation")
-                    if held(self.config["activation_hold"]):
+                    if fenced(self.config["activation_hold"]):
                         raise Busy("New publisher launches are fenced")
                     private_json(path, intent)
                     self.docker.create(role, intent)
@@ -432,10 +437,10 @@ class Runner:
                         raise JobError("Prepared container has inconsistent start history")
                     if reconcile_only:
                         return None
-                    if held(self.config["activation_hold"]):
+                    if fenced(self.config["activation_hold"]):
                         raise Busy("Starting the prepared publisher job is fenced")
                     with locked(self.directory / "launch.lock", wait=True):
-                        if held(self.config["activation_hold"]):
+                        if fenced(self.config["activation_hold"]):
                             raise Busy("Starting the prepared publisher job is fenced")
                         if self.signature() != (intent["image"], intent["configuration_sha256"]):
                             raise JobError("Prepared job configuration changed; it must not start")
@@ -484,7 +489,7 @@ class Runner:
                 except FileNotFoundError:
                     locks[name] = "missing"
         return {
-            "fenced": held(self.config["activation_hold"]),
+            "fenced": fenced(self.config["activation_hold"]),
             "containers": [
                 {
                     "id": row["Id"],

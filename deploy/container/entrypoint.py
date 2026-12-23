@@ -38,16 +38,17 @@ def main(argv=None):
             if not path.is_absolute():
                 print("PUBLISHER_ACTIVATION_HOLD must be an absolute path.", file=sys.stderr)
                 return 2
-            try:
-                path.lstat()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                print("Cannot check the publisher activation hold; job refused.", file=sys.stderr)
-                return 75
-            else:
-                print("Publisher activation is on hold; job refused.", file=sys.stderr)
-                return 75
+            for marker in (path, path.with_name("privacy-cutover.hold")):
+                try:
+                    marker.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    print("Cannot check the publisher activation hold; job refused.", file=sys.stderr)
+                    return 75
+                else:
+                    print("Publisher activation is on hold; job refused.", file=sys.stderr)
+                    return 75
     if name == "admin":
         command = [str(Path(sys.executable).with_name("wtf-adsb-publisher")), *arguments]
     else:

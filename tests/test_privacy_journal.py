@@ -13,6 +13,7 @@ from test_ingest import FeedFixture
 
 from tools import stage_privacy_journal as journal_stage
 from tools import stage_privacy_producer as producer_stage
+from tools import stage_privacy_replacement
 from wtf_adsb_publisher import wire
 
 MARKER = "PRIVATE-SYNTHETIC-SOURCE-MARKER"
@@ -195,6 +196,53 @@ class PrivacyJournalTests(FeedFixture, unittest.TestCase):
                 self.assertNotIn(value.encode(), path.read_bytes())
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertTrue(json.loads((self.output / "receipt.json").read_text())["held"])
+
+    def test_receipt_binds_scope_and_consistent_source_snapshots_including_wal(self):
+        with closing(sqlite3.connect(self.journal)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("INSERT INTO coverage(day,seconds,polls) VALUES ('2026-02-01','50','1')")
+            writer.commit()
+            self.stage()
+            receipt = json.loads((self.output / "receipt.json").read_text())
+            self.assertEqual(receipt["version"], 2)
+            self.assertEqual(
+                receipt["case_scope_sha256"],
+                journal_stage._case_digest([self.target], [MARKER], [ADDRESS], PIPELINE, DETECTOR),
+            )
+            self.assertNotEqual(
+                receipt["case_scope_sha256"],
+                journal_stage._case_digest([self.target], [MARKER], [OTHER], PIPELINE, DETECTOR),
+            )
+            for source, key in (
+                (self.journal, "source_journal_snapshot_sha256"),
+                (self.identity, "source_identity_snapshot_sha256"),
+            ):
+                with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as reader:
+                    snapshot = self.root / (source.stem + "-verification.sqlite3")
+                    journal_stage._backup(reader, snapshot)
+                self.assertEqual(receipt[key], stage_privacy_replacement._digest(snapshot))
+            writer.execute("UPDATE coverage SET polls='2' WHERE day='2026-02-01'")
+            writer.commit()
+            with closing(sqlite3.connect(self.journal.as_uri() + "?mode=ro", uri=True)) as reader:
+                snapshot = self.root / "changed-verification.sqlite3"
+                journal_stage._backup(reader, snapshot)
+            self.assertNotEqual(
+                receipt["source_journal_snapshot_sha256"], stage_privacy_replacement._digest(snapshot)
+            )
+
+    def test_source_snapshot_remains_comparable_after_wal_checkpoint(self):
+        with closing(sqlite3.connect(self.journal)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("INSERT INTO coverage(day,seconds,polls) VALUES ('2026-02-01','50','1')")
+            writer.commit()
+            self.stage()
+        receipt = json.loads((self.output / "receipt.json").read_text())
+        with closing(sqlite3.connect(self.journal.as_uri() + "?mode=ro", uri=True)) as reader:
+            snapshot = self.root / "checkpointed-source.sqlite3"
+            journal_stage._backup(reader, snapshot)
+        self.assertEqual(
+            receipt["source_journal_snapshot_sha256"], stage_privacy_replacement._digest(snapshot)
+        )
 
     def test_mixed_group_is_refused_without_publishing(self):
         with closing(sqlite3.connect(self.identity)) as db, db:

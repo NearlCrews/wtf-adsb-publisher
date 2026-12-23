@@ -1,7 +1,9 @@
 """Ghost assessment binds the selected case to held state and a complete inventory."""
 
 import json
+import sqlite3
 import unittest
+from contextlib import closing
 from unittest.mock import Mock, patch
 
 import test_privacy_publisher as publisher_tests
@@ -214,6 +216,14 @@ class PrivacyGhostAssessmentTests(unittest.TestCase):
         changed["records"] = []
         public_events.write_json_atomic(path, changed, private=True)
         with self.assertRaisesRegex(ValueError, "ownership differs"):
+            self.assess()
+        self.assertFalse(self.destination.exists())
+
+    def test_source_producer_changes_after_staging_are_refused(self):
+        source = self.fixture.ledger_fixture.fixture.source
+        with closing(sqlite3.connect(source)) as db, db:
+            db.execute("UPDATE deliveries SET cursor=cursor-1")
+        with self.assertRaisesRegex(ValueError, "Producer changed"):
             self.assess()
         self.assertFalse(self.destination.exists())
 

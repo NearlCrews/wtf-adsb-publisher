@@ -407,7 +407,10 @@ size plus 1 GiB of free space. Additional row and relationship limits bound
 the identity reconciliation; a larger case needs separate investigation.
 
 The output directory contains `journal.sqlite3`, `identities.sqlite3`, and a
-private receipt with checksums binding those copies to the held producer.
+private receipt with checksums binding those copies to the held producer, the
+case scope, and consistent snapshots of both source databases, including
+committed WAL entries. The source snapshots allow a later cutover to reject
+changes made after staging.
 The checksums detect accidental changes and do not authenticate their source.
 Both databases contain a `privacy_staging` hold table. A compatible current
 engine refuses to collect from or project these copies; older versions do not.
@@ -500,8 +503,10 @@ The result contains `feed/`, `state/`, `receipt.json`, and a separate sensitive
 `ghost-ownership.json`. The ownership file retains case identifiers and is
 only a set of ledger-derived hints, not a current Ghost inventory. Include it
 in eventual cleanup. The receipt records input and output checksums and counts;
-checksums detect accidental changes but do not authenticate their source.
-The held bundle must not be activated or unpaused. A later coordinated recovery
+checksums detect accidental changes but do not authenticate their source. The
+receipt also binds the complete staged feed and state trees and a consistent
+source producer snapshot. The held bundle must not be activated or unpaused.
+A later coordinated recovery
 must rebuild the snapshot and reconcile every publication target first.
 
 The state tree is limited to 100,000 entries and 32 GiB. The identifier scan
@@ -512,6 +517,60 @@ unknown schema, or remaining case references. They cannot establish that all
 encodings or derived references have been found. Existing Ghost posts, website
 releases, other consumers, backups, provider caches, and external copies remain
 outside this bundle. This operation alone does not complete privacy erasure.
+
+## Install held local privacy replacements
+
+`tools/install_privacy_local.py` can install the held local producer, journal,
+identity, feed, and publisher state as one recoverable cutover. This does not
+activate them. Use current engine and publisher images with privacy cutover
+holds, and restage any journal or publisher bundle made with older receipt
+versions. Fence and drain publisher jobs, stop the engine and private viewer,
+and inventory every other consumer of the feed and state. Stop any other writer
+or reader that cannot tolerate the held generation. The tool detects running
+containers with overlapping bind mounts; it cannot discover every host process,
+remote consumer, filesystem snapshot, or external copy.
+
+Use the same case, whole-address scope, pipeline, and detector for every stage.
+The original producer, journal, identity, inbox, and budget databases must be
+stopped with no SQLite WAL, shared-memory, or rollback-journal sidecars. The
+configured publisher must use the default `inbox.sqlite3` and `budget.sqlite3`
+state paths. The engine must have one supported receiver pipeline and one file
+output; supply their configured names. The example below
+uses private paths and an existing private transaction parent:
+
+```sh
+.venv/bin/python tools/install_privacy_local.py --jobs-config /private/config/jobs.json install --producer /private/engine-state/engine.sqlite3 --staged-producer /private/producer-staging/engine.sqlite3 --journal /private/engine-state/plugins/native/receiver/journal.sqlite3 --identity /private/engine-state/plugins/native/wtf_adsb-collection/identities.sqlite3 --journal-stage /private/journal-staging --bundle /private/bundles/case-001 --feed /private/feed --case /private/case/case.json --scope /private/case/scope.json --pipeline native --detector wtf_adsb-collection --output-name publisher --transaction-parent /private/transactions --compose-directory /opt/docker-compose/adsb
+```
+
+The tool drains the configured publisher jobs and locks the engine and job
+state. It verifies the case and source snapshot bindings, complete staged
+publisher trees, original feed and inbox head, remaining engine files,
+configured mounts, stopped
+services, and both image hold guards in network-disabled containers. It creates
+durable cutover holds for the engine and publisher, then atomically exchanges
+each target with a verified replacement. The private transaction records the
+paths and checksums needed for forward recovery. Each original remains in a
+private `.privacy-local-*` quarantine beside its former location and still
+contains the selected data. The command prints the transaction path before its
+first exchange. If it is killed before that message, inspect the private
+transaction parent for an incomplete transaction; no exchange occurs before
+the transaction record is durable.
+
+After interruption, keep the holds in place, stop the engine and viewer, and
+resume with the transaction path printed by the original command:
+
+```sh
+.venv/bin/python tools/install_privacy_local.py --jobs-config /private/config/jobs.json resume --transaction /private/transactions/privacy-cutover-TRANSACTION_ID
+```
+
+The resume operation checks the holds, runtime, target identities, and
+quarantines, and proceeds forward. A missing hold after any exchange, changed
+target, changed replacement, changed runtime, or ambiguous quarantine stops
+recovery. Do not remove the cutover holds, start the engine or viewer, or resume
+publishing. The viewer's saved-writing archive, Ghost, static releases,
+exclusion policy, all consumers, quarantined originals, backups, and external
+copies still need coordinated handling. This
+step neither deletes those copies nor proves erasure.
 
 ## Assess a Ghost inventory for a privacy case
 
@@ -548,6 +607,9 @@ prove erasure. Inventories are limited to 256 MiB and 50,000 items. The
 assessment permits at most 100,000 included revisions, 1,000 scanned case
 identifiers, 5 million claim comparisons, and 100,000 candidates. This tool expects the default
 `inbox.sqlite3` and `budget.sqlite3` state paths.
+It verifies a private snapshot of the original producer against the bundle.
+After a forced interruption, an assessment parent can contain a sensitive
+`.privacy-ghost-source-*` directory; remove it only after the process stops.
 
 ## Assess a restored Ghost database for a privacy case
 

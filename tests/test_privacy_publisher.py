@@ -220,6 +220,25 @@ class PublisherPrivacyTests(unittest.TestCase):
             self.stage()
         self.assertFalse(self.destination.exists())
 
+    def test_bundle_receipt_binds_case_and_every_feed_and_state_file(self):
+        self.stage()
+        target = self.ledger_fixture.fixture.target
+        receipt = json.loads((self.destination / "receipt.json").read_text())
+        staging._verify_bundle(self.destination, receipt, [target], [MARKER])
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            staging._verify_bundle(self.destination, receipt, [target], ["DIFFERENT-PRIVATE-TERM"])
+        state_file = self.destination / "state/entities.json"
+        original = state_file.read_bytes()
+        state_file.write_bytes(b"{}\n")
+        with self.assertRaisesRegex(ValueError, "tree changed"):
+            staging._verify_bundle(self.destination, receipt, [target], [MARKER])
+        state_file.write_bytes(original)
+        extra = self.destination / "feed/extra.json"
+        extra.write_text("{}")
+        extra.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "tree changed"):
+            staging._verify_bundle(self.destination, receipt, [target], [MARKER])
+
     def test_private_json_reader_allows_ledger_sized_documents(self):
         path = self.state / "large-synthetic.json"
         public_events.write_json_atomic(path, {"data": "x" * 100}, private=True)

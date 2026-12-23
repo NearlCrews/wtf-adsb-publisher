@@ -1,0 +1,460 @@
+"""Local privacy cutover holds writers and resumes atomic swaps after interruption."""
+
+import json
+import sqlite3
+import unittest
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import test_privacy_journal as journal_tests
+import test_privacy_publisher as publisher_tests
+
+from tools import install_privacy_local as install
+from wtf_adsb_publisher import cli, public_events
+
+RUNTIME_PREFLIGHT = install._runtime_preflight
+
+
+class FakeRunner:
+    def __init__(self, fixture):
+        self.directory = fixture.root / "jobs"
+        self.directory.mkdir(mode=0o700)
+        self.config = {
+            "activation_hold": str(fixture.hold),
+            "publisher_state_directory": str(fixture.state),
+            "budget_database": str(fixture.budget),
+        }
+
+    def drain(self):
+        if not Path(self.config["activation_hold"]).is_file():
+            raise ValueError("fixture hold missing")
+
+    def application_locks(self):
+        state = Path(self.config["publisher_state_directory"])
+        return {
+            "writer": state / "writer/status.json.lock",
+            "weekly": state / "weekly/status.json.lock",
+            "ledger": state / "ledger.json.lock",
+            "ai": state / "budget.ai.lock",
+        }
+
+
+class PrivacyLocalInstallTests(unittest.TestCase):
+    def setUp(self):
+        self.publisher = publisher_tests.PublisherPrivacyTests(
+            "test_bundle_preserves_unrelated_history_and_budget_and_holds_every_reader"
+        )
+        self.publisher.setUp()
+        self.addCleanup(self.publisher.doCleanups)
+        self.publisher.stage()
+        self.fixture = self.publisher.ledger_fixture.fixture
+        self.fixture.stage()
+        self.fixture.feed.chmod(0o700)
+        for path in self.fixture.feed.rglob("*"):
+            path.chmod(0o700 if path.is_dir() else 0o600)
+        self.runner = FakeRunner(self.publisher)
+        self.root = self.fixture.root
+        guard = patch.object(install, "_runtime_preflight", return_value="a" * 64)
+        guard.start()
+        self.addCleanup(guard.stop)
+        case_dir = self.root / "case-files"
+        case_dir.mkdir(mode=0o700)
+        self.case, self.scope = case_dir / "case.json", case_dir / "scope.json"
+        public_events.write_json_atomic(
+            self.case, {"event_ids": [self.fixture.target], "terms": [journal_tests.MARKER]}, private=True
+        )
+        public_events.write_json_atomic(
+            self.scope,
+            {"scope": "all_history_for_addresses", "addresses": [journal_tests.ADDRESS]},
+            private=True,
+        )
+        self.transactions = self.root / "transactions"
+        self.transactions.mkdir(mode=0o700)
+
+    def install(self, **options):
+        f = self.fixture
+        return install.install(
+            self.runner,
+            f.source,
+            f.staged_producer,
+            f.journal,
+            f.identity,
+            f.output,
+            self.publisher.destination,
+            f.feed,
+            self.case,
+            self.scope,
+            journal_tests.PIPELINE,
+            journal_tests.DETECTOR,
+            "files",
+            self.transactions,
+            self.root,
+            **options,
+        )
+
+    def test_installs_held_components_and_preserves_originals_in_quarantine(self):
+        before = {
+            "producer": self.fixture.source.read_bytes(),
+            "journal": self.fixture.journal.read_bytes(),
+            "identity": self.fixture.identity.read_bytes(),
+            "feed": cli.state_manifest(self.fixture.feed),
+            "state": cli.state_manifest(self.publisher.state),
+        }
+        result = self.install()
+        self.assertTrue(result["held"])
+        self.assertEqual(result["components"], 5)
+        transaction = Path(result["transaction"])
+        record = json.loads((transaction / "transaction.json").read_text())
+        self.assertEqual(record["phase"], "held")
+        for item in record["targets"]:
+            scratch = Path(item["scratch"])
+            self.assertEqual(
+                scratch.read_bytes() if item["kind"] == "file" else cli.state_manifest(scratch),
+                before[item["name"]],
+            )
+        self.assertTrue((self.fixture.state / "privacy-cutover.hold").exists())
+        self.assertTrue(self.publisher.hold.with_name("privacy-cutover.hold").exists())
+        for path in (self.fixture.source, self.fixture.journal, self.fixture.identity):
+            self.assertNotIn(journal_tests.MARKER.encode(), path.read_bytes())
+            self.assertNotIn(self.fixture.target.encode(), path.read_bytes())
+        with closing(sqlite3.connect(self.fixture.source)) as db:
+            self.assertEqual(
+                db.execute("SELECT value FROM meta WHERE key='privacy_staging'").fetchone(), ("true",)
+            )
+        self.assertEqual(install.resume(self.runner, transaction)["components"], 5)
+
+    def test_interruption_after_each_atomic_exchange_resumes_forward(self):
+        for interrupted_at in range(1, 6):
+            with self.subTest(interrupted_at=interrupted_at):
+                case = type(self)("test_installs_held_components_and_preserves_originals_in_quarantine")
+                case.setUp()
+                try:
+                    real = install._exchange
+                    calls = 0
+
+                    def interrupt_after_exchange(left, right, *, _real=real, _at=interrupted_at):
+                        nonlocal calls
+                        _real(left, right)
+                        calls += 1
+                        if calls == _at:
+                            raise RuntimeError("synthetic interruption")
+
+                    with (
+                        patch.object(install, "_exchange", side_effect=interrupt_after_exchange),
+                        self.assertRaises(RuntimeError),
+                    ):
+                        case.install()
+                    (transaction,) = case.transactions.glob("privacy-cutover-*")
+                    self.assertTrue((case.fixture.state / "privacy-cutover.hold").exists())
+                    self.assertTrue(case.publisher.hold.with_name("privacy-cutover.hold").exists())
+                    self.assertTrue(install.resume(case.runner, transaction)["held"])
+                finally:
+                    case.doCleanups()
+
+    def test_missing_cutover_hold_after_a_swap_refuses_recovery(self):
+        real = install._exchange
+        announced = []
+
+        def interrupt_after_exchange(left, right):
+            real(left, right)
+            raise RuntimeError("synthetic interruption")
+
+        with (
+            patch.object(install, "_exchange", side_effect=interrupt_after_exchange),
+            self.assertRaises(RuntimeError),
+        ):
+            self.install(on_transaction=announced.append)
+        (transaction,) = self.transactions.glob("privacy-cutover-*")
+        self.assertEqual(announced, [transaction])
+        self.publisher.hold.with_name("privacy-cutover.hold").unlink()
+        with self.assertRaisesRegex(ValueError, "hold is missing"):
+            install.resume(self.runner, transaction)
+
+    def test_interruption_during_hold_creation_can_resume_before_any_swap(self):
+        real_link = install.os.link
+
+        def interrupted_link(*args, **kwargs):
+            real_link(*args, **kwargs)
+            raise RuntimeError("synthetic interruption")
+
+        with patch.object(install.os, "link", side_effect=interrupted_link), self.assertRaises(RuntimeError):
+            self.install()
+        (transaction,) = self.transactions.glob("privacy-cutover-*")
+        self.assertTrue(self.publisher.hold.with_name("privacy-cutover.hold").exists())
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+        self.assertTrue(install.resume(self.runner, transaction)["held"])
+
+    def test_interrupted_partial_tree_copy_is_recreated_on_resume(self):
+        def interrupted_copy(_source, destination):
+            destination.mkdir(mode=0o700)
+            (destination / "partial").write_bytes(b"partial")
+            (destination / "partial").chmod(0o600)
+            raise RuntimeError("synthetic interruption")
+
+        with (
+            patch.object(install.cli, "copy_private_tree", side_effect=interrupted_copy),
+            self.assertRaises(RuntimeError),
+        ):
+            self.install()
+        (transaction,) = self.transactions.glob("privacy-cutover-*")
+        self.assertTrue(install.resume(self.runner, transaction)["held"])
+
+    def test_new_sqlite_sidecar_stops_swap_and_can_be_recovered(self):
+        real = install._copy
+        sidecar = Path(str(self.fixture.source) + "-wal")
+
+        def create_sidecar(source, destination, kind):
+            real(source, destination, kind)
+            sidecar.write_bytes(b"unexpected")
+            sidecar.chmod(0o600)
+
+        with (
+            patch.object(install, "_copy", side_effect=create_sidecar),
+            self.assertRaisesRegex(ValueError, "sidecars"),
+        ):
+            self.install()
+        (transaction,) = self.transactions.glob("privacy-cutover-*")
+        self.assertTrue((self.fixture.state / "privacy-cutover.hold").exists())
+        sidecar.unlink()
+        self.assertTrue(install.resume(self.runner, transaction)["held"])
+
+    def test_live_target_change_during_copy_stops_before_exchange(self):
+        real = install._copy
+
+        def change_live(source, destination, kind):
+            real(source, destination, kind)
+            with self.fixture.source.open("ab") as stream:
+                stream.write(b"unexpected")
+
+        with (
+            patch.object(install, "_copy", side_effect=change_live),
+            self.assertRaisesRegex(ValueError, "target changed during preparation"),
+        ):
+            self.install()
+        self.assertTrue((self.fixture.state / "privacy-cutover.hold").exists())
+        self.assertTrue(self.publisher.hold.with_name("privacy-cutover.hold").exists())
+
+    def test_insufficient_space_refuses_without_installing(self):
+        with (
+            patch.object(install.shutil, "disk_usage", return_value=SimpleNamespace(free=0)),
+            self.assertRaisesRegex(ValueError, "space"),
+        ):
+            self.install()
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+
+    def test_runtime_change_refuses_recovery(self):
+        result = self.install()
+        with (
+            patch.object(install, "_runtime_preflight", return_value="b" * 64),
+            self.assertRaisesRegex(ValueError, "runtime changed"),
+        ):
+            install.resume(self.runner, Path(result["transaction"]))
+
+    def test_changed_activation_hold_refuses_recovery(self):
+        result = self.install()
+        self.publisher.hold.write_text("different owner")
+        with self.assertRaisesRegex(ValueError, "activation hold changed"):
+            install.resume(self.runner, Path(result["transaction"]))
+
+    def test_changed_case_or_receipt_refuses_recovery(self):
+        result = self.install()
+        self.case.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "case or receipt changed"):
+            install.resume(self.runner, Path(result["transaction"]))
+        self.assertTrue((self.fixture.state / "privacy-cutover.hold").exists())
+        self.assertTrue(self.publisher.hold.with_name("privacy-cutover.hold").exists())
+
+    def test_changed_source_producer_refuses_without_installing(self):
+        with closing(sqlite3.connect(self.fixture.source)) as db, db:
+            db.execute("UPDATE inputs SET checkpoint='different'")
+        with self.assertRaisesRegex(ValueError, "original producer changed"):
+            self.install()
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+
+    def test_parent_traversal_refuses_before_draining(self):
+        source = self.fixture.state / "other/../engine.sqlite3"
+        with (
+            patch.object(self.fixture, "source", source),
+            patch.object(self.runner, "drain") as drain,
+            self.assertRaisesRegex(ValueError, "parent traversal"),
+        ):
+            self.install()
+        drain.assert_not_called()
+
+    def test_changed_source_publisher_state_refuses_without_installing(self):
+        (self.publisher.state / "entities.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            self.install()
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+
+    def test_changed_staged_identity_refuses_without_installing(self):
+        with (self.fixture.output / "identities.sqlite3").open("ab") as stream:
+            stream.write(b"changed")
+        with self.assertRaisesRegex(ValueError, "staged journal component changed"):
+            self.install()
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+
+    def test_invalid_journal_receipt_version_refuses(self):
+        path = self.fixture.output / "receipt.json"
+        receipt = json.loads(path.read_text())
+        receipt["version"] = 2.0
+        public_events.write_json_atomic(path, receipt, private=True)
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            self.install()
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+
+    def test_unreplaced_engine_cache_with_case_reference_refuses(self):
+        cache = self.fixture.state / "old-cache.json"
+        cache.write_text(json.dumps({"private": journal_tests.MARKER}))
+        cache.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "Unreplaced engine state"):
+            self.install()
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+
+    def test_changed_source_journal_refuses_without_installing(self):
+        before = self.fixture.source.read_bytes()
+        with closing(sqlite3.connect(self.fixture.journal)) as db, db:
+            db.execute("UPDATE coverage SET polls='999'")
+        with self.assertRaisesRegex(ValueError, "source journal component changed"):
+            self.install()
+        self.assertEqual(self.fixture.source.read_bytes(), before)
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+
+    def test_different_case_scope_refuses_without_installing(self):
+        public_events.write_json_atomic(
+            self.scope,
+            {"scope": "all_history_for_addresses", "addresses": [journal_tests.OTHER]},
+            private=True,
+        )
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            self.install()
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+
+    def test_changed_staged_feed_refuses_without_installing(self):
+        path = self.publisher.destination / "feed/extra"
+        path.write_text("unexpected")
+        path.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "tree changed"):
+            self.install()
+        self.assertFalse((self.fixture.state / "privacy-cutover.hold").exists())
+
+    def test_runtime_preflight_checks_stopped_services_mounts_and_both_image_guards(self):
+        image = "sha256:" + "d" * 64
+        publisher_image = "sha256:" + "e" * 64
+        config_dir = self.root / "engine-config"
+        config_dir.mkdir(mode=0o700)
+        config = config_dir / "receiver.toml"
+        config.write_text(
+            'state_directory = "/state"\n'
+            '[[pipelines]]\nname = "native"\n'
+            'input = {plugin = "wtf_adsb.receiver_service", name = "receiver"}\n'
+            'detectors = [{plugin = "wtf_adsb.collection"}]\n'
+            '[[outputs]]\nname = "files"\nplugin = "wtf_adsb.files"\n'
+            'options = {directory = "/feed"}\n'
+        )
+        config.chmod(0o600)
+        journal = self.fixture.source.parent / "plugins/native/receiver/journal.sqlite3"
+        identity = self.fixture.source.parent / "plugins/native/wtf_adsb-collection/identities.sqlite3"
+        engine = {
+            "image": image,
+            "command": ["run", "--config", "/config/receiver.toml"],
+            "volumes": [
+                {"target": "/state", "type": "bind", "source": str(self.fixture.source.parent)},
+                {"target": "/feed", "type": "bind", "source": str(self.fixture.feed)},
+                {"target": "/config", "type": "bind", "source": str(config_dir)},
+            ],
+        }
+        publisher = {
+            "volumes": [{"target": "/feed", "source": str(self.fixture.feed), "read_only": True}],
+            "environment": {"PUBLISHER_ACTIVATION_HOLD": "/control/activation.hold"},
+        }
+        self.runner.signature = lambda: (publisher_image, "signature")
+        self.runner.docker = SimpleNamespace(
+            configuration=lambda: {"services": {role: publisher for role in install.jobs.ROLES}},
+            containers=lambda: [],
+        )
+        probes = []
+        unknown_consumer = False
+
+        def command(arguments, *, cwd=None, check=True):
+            if arguments[:4] == ["docker", "compose", "config", "--format"]:
+                viewer = {
+                    "command": ["serve", "--config", "/config/receiver.toml"],
+                    "volumes": engine["volumes"],
+                }
+                return json.dumps({"services": {"engine": engine, "discoveries": viewer}}).encode()
+            if arguments[:3] == ["docker", "image", "inspect"]:
+                return image.encode()
+            if arguments[:4] == ["docker", "compose", "ps", "--all"]:
+                return (arguments[-1] + "-container").encode()
+            if arguments == ["docker", "inspect", "unknown-container"]:
+                return json.dumps([{"Mounts": [{"Type": "bind", "Source": str(self.fixture.feed)}]}]).encode()
+            if arguments[:2] == ["docker", "inspect"]:
+                service = arguments[2].removesuffix("-container")
+                command_line = (
+                    engine["command"]
+                    if service == "engine"
+                    else ["serve", "--config", "/config/receiver.toml"]
+                )
+                mounts = [
+                    {"Destination": item["target"], "Type": "bind", "Source": item["source"]}
+                    for item in engine["volumes"]
+                ]
+                return json.dumps(
+                    [
+                        {
+                            "State": {"Running": False, "Status": "exited"},
+                            "Image": image,
+                            "Config": {"Entrypoint": ["wtf-adsb-engine"], "Cmd": command_line},
+                            "Mounts": mounts,
+                        }
+                    ]
+                ).encode()
+            if arguments == ["docker", "ps", "--quiet"]:
+                return b"unknown-container" if unknown_consumer else b""
+            if arguments[:2] == ["docker", "run"]:
+                probes.append(arguments)
+                return b""
+            if arguments[:3] == ["docker", "rm", "--force"]:
+                self.assertFalse(check)
+                return b""
+            raise AssertionError(arguments)
+
+        with patch.object(install, "_command", side_effect=command):
+            result = RUNTIME_PREFLIGHT(
+                self.runner,
+                self.root,
+                self.fixture.source,
+                journal,
+                identity,
+                self.fixture.feed,
+                "native",
+                "wtf_adsb-collection",
+                "files",
+            )
+        self.assertRegex(result, r"^[0-9a-f]{64}$")
+        self.assertEqual(len(probes), 2)
+        self.assertTrue(all("--read-only" in probe and "--network" in probe for probe in probes))
+        self.assertTrue(all("privacy-cutover.hold" in probe[-1] for probe in probes))
+        unknown_consumer = True
+        with (
+            patch.object(install, "_command", side_effect=command),
+            self.assertRaisesRegex(ValueError, "running container"),
+        ):
+            RUNTIME_PREFLIGHT(
+                self.runner,
+                self.root,
+                self.fixture.source,
+                journal,
+                identity,
+                self.fixture.feed,
+                "native",
+                "wtf_adsb-collection",
+                "files",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

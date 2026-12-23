@@ -27,6 +27,7 @@ if __package__:
     from . import (
         privacy_inventory,
         stage_privacy_inbox,
+        stage_privacy_journal,
         stage_privacy_ledger,
         stage_privacy_producer,
         stage_privacy_replacement,
@@ -34,6 +35,7 @@ if __package__:
 else:
     import privacy_inventory
     import stage_privacy_inbox
+    import stage_privacy_journal
     import stage_privacy_ledger
     import stage_privacy_producer
     import stage_privacy_replacement
@@ -87,6 +89,23 @@ def _preflight_tree(root):
                 if count > MAX_STATE_FILES or size > MAX_STATE_BYTES:
                     raise StageError("Publisher state exceeds the safety limit")
     return size
+
+
+def _verify_bundle(bundle, receipt, ids, terms):
+    if (
+        not isinstance(receipt, dict)
+        or type(receipt.get("version")) is not int
+        or receipt["version"] != 2
+        or receipt.get("held") is not True
+        or receipt.get("case_scope_sha256") != wire.digest({"event_ids": sorted(ids), "terms": sorted(terms)})
+    ):
+        raise StageError("Publisher bundle does not match the case")
+    for name in ("feed", "state"):
+        directory = bundle / name
+        _private_directory(directory)
+        _preflight_tree(directory)
+        if receipt.get(name + "_tree_sha256") != wire.digest(cli.state_manifest(directory)):
+            raise StageError("Publisher bundle tree changed after staging")
 
 
 def _read_json(path, maximum=MAX_STATUS_BYTES):
@@ -589,6 +608,10 @@ def stage(
                 db.execute("BEGIN")
                 versions.append(db.execute("PRAGMA data_version").fetchone()[0])
             old, new = stage_privacy_replacement._check_producers(source_db, held_db, selected)
+            source_producer_snapshot = root / "source-producer.sqlite3"
+            stage_privacy_journal._backup(source_db, source_producer_snapshot)
+            source_producer_sha256 = stage_privacy_replacement._digest(source_producer_snapshot)
+            source_producer_snapshot.unlink()
             identity = stage_privacy_ledger._history(source_db, selected)
             report = privacy_inventory.inventory([staged_producer], terms)
             if report["matches"] or report["unresolved"]:
@@ -665,16 +688,20 @@ def stage(
                 raise StageError("Held feed contains a case term or unresolved content")
             _scan_identifiers([output / "feed"], ids + scan_ids)
             receipt = {
-                "version": 1,
+                "version": 2,
                 "held": True,
+                "case_scope_sha256": wire.digest({"event_ids": sorted(ids), "terms": sorted(terms)}),
                 "source_stream": old["stream_id"],
                 "source_generation": old["generation"],
                 "replacement_generation": new["generation"],
                 "replacement_head": head,
                 "source_ledger_sha256": source_digest,
                 "source_state_sha256": wire.digest(source_manifest),
+                "source_producer_snapshot_sha256": source_producer_sha256,
                 "staged_producer_sha256": producer_digest,
                 "feed_manifest_sha256": manifest_digest,
+                "feed_tree_sha256": wire.digest(cli.state_manifest(output / "feed")),
+                "state_tree_sha256": wire.digest(cli.state_manifest(state)),
                 "inbox_sha256": stage_privacy_replacement._digest(target_inbox),
                 "ledger_sha256": stage_privacy_replacement._digest(state / "ledger.json"),
                 "budget_sha256": stage_privacy_replacement._digest(state / _relative(budget_relative)),

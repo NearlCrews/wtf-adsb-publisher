@@ -194,6 +194,19 @@ class ContainerJobTests(unittest.TestCase):
         self.assertEqual(self.runner.run_role("write", reconcile_only=True), 0)
         self.assertEqual(self.docker.creations, 1)
 
+    def test_privacy_cutover_marker_fences_new_jobs_even_without_activation_hold(self):
+        marker = Path(self.config["activation_hold"]).with_name("privacy-cutover.hold")
+        marker.touch()
+        self.assertTrue(self.runner.status()["fenced"])
+        with self.assertRaises(jobs.Busy):
+            self.runner.run_role("publish")
+        self.assertEqual(self.docker.creations, 0)
+        marker.unlink()
+        marker.symlink_to(self.root / "missing")
+        with self.assertRaises(jobs.Busy):
+            self.runner.run_role("write")
+        self.assertEqual(self.docker.creations, 0)
+
     def test_missing_or_mismatched_container_holds_instead_of_repeating(self):
         for missing in (False, True):
             with self.subTest(missing=missing):

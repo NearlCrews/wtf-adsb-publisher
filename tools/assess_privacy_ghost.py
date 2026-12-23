@@ -9,6 +9,7 @@ import argparse
 import io
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -22,6 +23,7 @@ if __package__:
     from . import (
         privacy_inventory,
         stage_privacy_inbox,
+        stage_privacy_journal,
         stage_privacy_ledger,
         stage_privacy_producer,
         stage_privacy_publisher,
@@ -30,6 +32,7 @@ if __package__:
 else:
     import privacy_inventory
     import stage_privacy_inbox
+    import stage_privacy_journal
     import stage_privacy_ledger
     import stage_privacy_producer
     import stage_privacy_publisher
@@ -316,8 +319,7 @@ def assess(producer, staged_producer, state, hold, bundle, case, inventory, dest
         exported = stage_privacy_publisher._read_json(inventory, MAX_INVENTORY_BYTES)
         posts, pages, revisions_included = _inventory(exported)
         original, original_digest = stage_privacy_ledger._read_ledger(ledger_file)
-        if not isinstance(receipt, dict) or receipt.get("version") != 1 or receipt.get("held") is not True:
-            raise StageError("Publisher bundle receipt is invalid")
+        stage_privacy_publisher._verify_bundle(bundle, receipt, ids, terms)
         if receipt.get("source_state_sha256") != wire.digest(source_manifest):
             raise StageError("Publisher state differs from the staged bundle")
         if receipt.get("source_ledger_sha256") != original_digest:
@@ -334,6 +336,24 @@ def assess(producer, staged_producer, state, hold, bundle, case, inventory, dest
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("BEGIN")
             versions = [db.execute("PRAGMA data_version").fetchone()[0] for db in (source, staged)]
+            size = (
+                source.execute("PRAGMA page_count").fetchone()[0]
+                * source.execute("PRAGMA page_size").fetchone()[0]
+            )
+            if (
+                size > stage_privacy_producer.MAX_DATABASE_BYTES
+                or shutil.disk_usage(destination.parent).free < size + 1024**3
+            ):
+                raise StageError("Insufficient space for producer verification")
+            with tempfile.TemporaryDirectory(
+                prefix=".privacy-ghost-source-", dir=destination.parent
+            ) as temporary:
+                snapshot = Path(temporary) / "producer.sqlite3"
+                stage_privacy_journal._backup(source, snapshot)
+                if receipt.get("source_producer_snapshot_sha256") != stage_privacy_replacement._digest(
+                    snapshot
+                ):
+                    raise StageError("Producer changed after bundle staging")
             selected = set(ids)
             old, _ = stage_privacy_replacement._check_producers(source, staged, selected)
             identity = stage_privacy_ledger._history(source, selected)
@@ -374,6 +394,7 @@ def assess(producer, staged_producer, state, hold, bundle, case, inventory, dest
         }
         if cli.state_manifest(state) != source_manifest:
             raise StageError("Publisher state changed during assessment")
+        stage_privacy_publisher._verify_bundle(bundle, receipt, ids, terms)
         if any(stage_privacy_ledger._signature(path) != signature for path, signature in before.items()):
             raise StageError("An assessment input or activation hold changed")
         for path, signature in sidecars.items():

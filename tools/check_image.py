@@ -184,6 +184,11 @@ hold.unlink()
 hold.symlink_to(directory / 'missing')
 assert invoke('publish').returncode == 75
 hold.unlink()
+privacy = directory / 'privacy-cutover.hold'
+privacy.write_text('held')
+for alias in ('publish', 'write', 'weekly'):
+    assert invoke(alias, '--config', '/does-not-exist').returncode == 75
+privacy.unlink()
 directory.chmod(0)
 try:
     assert invoke('publish').returncode == 75
@@ -192,7 +197,7 @@ finally:
 assert invoke('publish', '--unknown-argument').returncode == 2
 assert invoke('invalid-command').returncode == 2
 assert invoke('admin', '--help').returncode == 0
-print('Entrypoint arguments, activation hold, permission failures and exit statuses passed.')
+print('Entrypoint arguments, activation and privacy holds, permission failures and exit statuses passed.')
 """
 
 PIPELINE = r"""

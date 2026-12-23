@@ -427,6 +427,18 @@ def _backup(source, destination):
         source.backup(copy, pages=256, progress=progress, sleep=0.1)
 
 
+def _case_digest(event_ids, terms, addresses, pipeline, detector):
+    return wire.digest(
+        {
+            "event_ids": sorted(event_ids),
+            "terms": sorted(terms),
+            "addresses": sorted(addresses),
+            "pipeline": pipeline,
+            "detector": detector,
+        }
+    )
+
+
 def stage(
     producer, staged_producer, journal, identity, destination, event_ids, terms, addresses, pipeline, detector
 ):
@@ -504,6 +516,8 @@ def stage(
             output.mkdir(mode=0o700)
             _backup(journal_db, work_journal)
             _backup(identity_db, work_identity)
+            source_journal_sha256 = stage_privacy_replacement._digest(work_journal)
+            source_identity_sha256 = stage_privacy_replacement._digest(work_identity)
             with closing(sqlite3.connect(work_journal)) as j, closing(sqlite3.connect(work_identity)) as i:
                 for db in (j, i):
                     db.execute("PRAGMA trusted_schema=OFF")
@@ -536,10 +550,13 @@ def stage(
                 with path.open("rb") as stream:
                     os.fsync(stream.fileno())
             receipt = {
-                "version": 1,
+                "version": 2,
                 "held": True,
+                "case_scope_sha256": _case_digest(ids, terms, addresses, pipeline, detector),
                 "source_stream": old["stream_id"],
                 "source_generation": old["generation"],
+                "source_journal_snapshot_sha256": source_journal_sha256,
+                "source_identity_snapshot_sha256": source_identity_sha256,
                 "staged_producer_sha256": stage_privacy_replacement._digest(staged_producer),
                 "journal_sha256": stage_privacy_replacement._digest(output / "journal.sqlite3"),
                 "identity_sha256": stage_privacy_replacement._digest(output / "identities.sqlite3"),
