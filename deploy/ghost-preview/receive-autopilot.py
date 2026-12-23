@@ -3,6 +3,7 @@
 
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -328,6 +329,9 @@ def finish_install(journal):
         rollback(journal)
         raise
     receipt = {"sha256": journal["sha256"], "healthy": True, "files": len(journal["manifest"])}
+    if "privacy_case_sha256" in journal:
+        receipt["privacy_case_sha256"] = journal["privacy_case_sha256"]
+        receipt["privacy_site_sha256"] = journal["privacy_site_sha256"]
     write_json(ROOT / "autopilot-release.json", receipt)
     clear_journal()
     return receipt
@@ -360,10 +364,23 @@ def recover():
         sync_directory(ROOT)
 
 
-def install(incoming, expected):
+def install(incoming, expected, *, privacy_check=None, privacy_case_sha256=None):
     retain_immutable(ROOT / "site", incoming)
+    site_digest = None
+    if privacy_check is not None:
+        site_digest = privacy_check(incoming)
     manifest = inventory(incoming)
+    if (
+        privacy_check is not None
+        and hashlib.sha256(
+            json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        != site_digest
+    ):
+        raise ValueError("The checked privacy site changed before installation")
     sync_site(incoming)
+    if privacy_check is not None and inventory(incoming) != manifest:
+        raise ValueError("The checked privacy site changed before installation")
     backup = ROOT / "site-before-autopilot"
     if backup.exists():
         shutil.rmtree(backup)
@@ -371,6 +388,9 @@ def install(incoming, expected):
     incoming.rename(ROOT / "site-next-autopilot")
     sync_directory(ROOT)
     journal = {"version": 1, "phase": "installing", "sha256": expected, "manifest": manifest}
+    if privacy_case_sha256 is not None:
+        journal["privacy_case_sha256"] = privacy_case_sha256
+        journal["privacy_site_sha256"] = site_digest
     write_json(ROOT / "autopilot-install.json", journal)
     return finish_install(journal)
 
@@ -379,16 +399,131 @@ def receive(stream, expected):
     if not re.fullmatch(r"[a-f0-9]{64}", expected):
         raise ValueError("Invalid release digest")
     with writer_lock():
+        if (ROOT / "privacy-release.hold").exists() or (ROOT / "privacy-release.hold").is_symlink():
+            raise ValueError("A privacy release is held")
         recover()
         with tempfile.TemporaryDirectory(prefix="autopilot-", dir=ROOT) as temporary:
             site = read_release(stream, expected, Path(temporary))
             return install(site, expected)
 
 
+def receive_privacy(stream, expected):
+    """Install a case-checked release and retain a durable release hold."""
+    import privacy_site_retire as privacy
+
+    if not re.fullmatch(r"[a-f0-9]{64}", expected):
+        raise ValueError("Invalid release digest")
+    line = stream.readline(privacy.MAX_REQUEST + 2)
+    if not line.endswith(b"\n") or len(line) > privacy.MAX_REQUEST + 1:
+        raise ValueError("Invalid privacy request framing")
+    request = privacy._read(io.BytesIO(line), "--privacy-assess")
+    case_digest = privacy._digest({key: sorted(value) for key, value in request.items()})
+    hold = ROOT / "privacy-release.hold"
+
+    def check(site):
+        return privacy._site(
+            site.parent,
+            request["terms"],
+            request["record_ids"],
+            request["identifiers"],
+            inventory,
+            production_site,
+            published_events,
+        )
+
+    with writer_lock():
+        if hold.exists() or hold.is_symlink():
+            marker = privacy._private_json(hold)
+            if (
+                not isinstance(marker, dict)
+                or set(marker) != {"version", "case_sha256", "release_sha256", "source_site_sha256"}
+                or type(marker["version"]) is not int
+                or marker["version"] != 1
+                or marker["case_sha256"] != case_digest
+                or marker["release_sha256"] != expected
+                or not isinstance(marker["source_site_sha256"], str)
+                or not privacy.HEX.fullmatch(marker["source_site_sha256"])
+            ):
+                raise ValueError("A different privacy release is held")
+        else:
+            marker = None
+            for name in (
+                "autopilot-install.json",
+                "site-next-autopilot",
+                "privacy-retire.json",
+                "site-privacy-retired",
+            ):
+                path = ROOT / name
+                if path.exists() or path.is_symlink():
+                    raise ValueError("An existing operation requires recovery first")
+        journal_path = ROOT / "autopilot-install.json"
+        if journal_path.exists() or journal_path.is_symlink():
+            journal = privacy._private_json(journal_path)
+            if (
+                not isinstance(journal, dict)
+                or journal.get("privacy_case_sha256") != case_digest
+                or journal.get("sha256") != expected
+            ):
+                raise ValueError("A different release requires recovery first")
+            receipt = recover()
+            if receipt is None:
+                raise ValueError("The privacy release was rolled back; retry the installation")
+            if check(ROOT / "site") != receipt.get("privacy_site_sha256"):
+                raise ValueError("Recovered privacy site differs from its checked release")
+            return receipt
+        receipt_path = ROOT / "autopilot-release.json"
+        if hold.exists() and receipt_path.exists():
+            receipt = privacy._private_json(receipt_path)
+            if (
+                isinstance(receipt, dict)
+                and receipt.get("privacy_case_sha256") == case_digest
+                and receipt.get("sha256") != expected
+            ):
+                raise ValueError("A different release is already installed for this privacy case")
+            if (
+                isinstance(receipt, dict)
+                and receipt.get("healthy") is True
+                and receipt.get("privacy_case_sha256") == case_digest
+                and receipt.get("sha256") == expected
+            ):
+                if check(ROOT / "site") != receipt.get("privacy_site_sha256"):
+                    raise ValueError("Installed privacy site differs from its checked release")
+                return receipt
+        recover()
+        source_digest = privacy._digest(inventory(ROOT / "site"))
+        if marker is not None and marker["source_site_sha256"] != source_digest:
+            raise ValueError("The source site changed during privacy installation")
+        with tempfile.TemporaryDirectory(prefix="autopilot-", dir=ROOT) as temporary:
+            site = read_release(stream, expected, Path(temporary))
+            retain_immutable(ROOT / "site", site)
+            check(site)
+            if privacy._digest(inventory(ROOT / "site")) != source_digest:
+                raise ValueError("The source site changed during privacy installation")
+            if not hold.exists():
+                write_json(
+                    hold,
+                    {
+                        "version": 1,
+                        "case_sha256": case_digest,
+                        "release_sha256": expected,
+                        "source_site_sha256": source_digest,
+                    },
+                )
+
+            def check_install(candidate):
+                if privacy._digest(inventory(ROOT / "site")) != source_digest:
+                    raise ValueError("The source site changed during privacy installation")
+                return check(candidate)
+
+            return install(site, expected, privacy_check=check_install, privacy_case_sha256=case_digest)
+
+
 def main():
     os.umask(0o077)
     try:
-        if len(sys.argv) == 2 and sys.argv[1] in {"--privacy-assess", "--privacy-retire"}:
+        if len(sys.argv) == 3 and sys.argv[1] == "--privacy-install":
+            result = receive_privacy(sys.stdin.buffer, sys.argv[2])
+        elif len(sys.argv) == 2 and sys.argv[1] in {"--privacy-assess", "--privacy-retire"}:
             import privacy_site_retire
 
             result = privacy_site_retire.run(

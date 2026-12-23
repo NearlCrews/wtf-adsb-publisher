@@ -846,6 +846,25 @@ from an older release, so assess the actual installed site as described below.
 It does not validate the Ghost exchange, remove retained copies, or release a
 hold.
 
+The static receiver also has a held installation phase for a checked privacy
+release. It scans the assembled site after normal immutable-file retention and
+before the site switch, saves the previous site as the rollback, and records a
+case-specific `privacy-release.hold`. Ordinary receiver installations refuse
+to run while that hold exists. An interrupted installation can be retried with
+the same request and archive; a changed source, case, or release is refused.
+The request is a single JSON line followed immediately by the release archive
+on standard input. The request generated above already ends with a newline:
+
+```sh
+cat /private/static-case/static-request.json /private/release/release.tar.gz | ssh "$STATIC_HOST" sudo -n python3 /opt/wtf-adsb/theme-preview/receive-autopilot.py --privacy-install RELEASE_SHA256
+```
+
+This phase does not verify that Ghost and the local replacement belong to the
+same held transaction, retire the rollback, clean backups, or release the static
+hold. A complete coordinator and release procedure are not yet available. Do
+not use this intermediate phase for a live case until those steps are in place;
+retain all holds if an installation is interrupted.
+
 With the SSH alias for the static host in `STATIC_HOST`, first assess the
 current production site and its rollback copy:
 

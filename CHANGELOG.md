@@ -76,6 +76,8 @@ versions, and evidence contract versions are tracked separately.
 
 ### Changed
 
+- A held static privacy installation checks retained assets before switching
+  the site and blocks ordinary releases until coordinated recovery.
 - Publisher image builds retain the image selected by scheduled jobs before
   replacing its build tag.
 - An existing inbox can follow a retained feed suffix after its cursor has
