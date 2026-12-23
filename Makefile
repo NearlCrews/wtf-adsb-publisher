@@ -68,7 +68,7 @@ prepare-checks:
 check: lint docs test test-theme test-ghost test-ghost-db test-wheel
 
 image:
-	docker build --tag "$(IMAGE)" .
+	$(HOST_PYTHON) tools/build_publisher_image.py --image "$(IMAGE)"
 
 test-image:
 	$(HOST_PYTHON) tools/check_image.py --image "$(IMAGE)"

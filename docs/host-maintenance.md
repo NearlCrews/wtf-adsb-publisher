@@ -48,6 +48,20 @@ the live engine and publisher images support retained feed suffixes and have
 been verified. The retention image pin is an operator-controlled private file;
 it must be updated only after those exact images pass deployment checks.
 
+`make image` and `make image-check` check the default private publisher job
+configuration before rebuilding their image tag. If that tag is the image used
+by scheduled jobs, the build keeps a separate `runtime-` tag containing the
+full image ID and holds the maintenance lock through the build. This prevents
+Docker from removing the active image when the build tag moves. For a job
+configuration outside the default location, pass its path explicitly:
+
+```sh
+python3 tools/build_publisher_image.py --image wtf-adsb-publisher:local --jobs-config /private/container/jobs.json
+```
+
+Direct `docker build` commands bypass this protection. Retain runtime tags
+until the corresponding image is no longer selected or needed for rollback.
+
 ## Optional NAS mirror verification
 
 A write-only rsync destination can compare a completed coordinated bundle

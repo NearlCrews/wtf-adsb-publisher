@@ -16,6 +16,10 @@ behind their individual latest releases; overriding them requires separate
 compatibility and security review. The two npm dependency audits reported no
 known vulnerabilities at the time of this check.
 
+On December 23, a resolver dry run found newer compatible theme-tool
+transitive versions. The lock now selects `minimatch` 11.0.22 and
+`@isaacs/nonrecursive-glob-match` 1.1.10. The direct pins remained current.
+
 The deployment pins Ghost 6.85.0, the latest compatible Ghost 6 image, along
 with current Caddy, Tailscale, and MySQL 8.0 image digests. The Ghost update
 was rehearsed by restoring an existing database and content backup into an

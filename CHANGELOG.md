@@ -76,6 +76,8 @@ versions, and evidence contract versions are tracked separately.
 
 ### Changed
 
+- Publisher image builds retain the image selected by scheduled jobs before
+  replacing its build tag.
 - An existing inbox can follow a retained feed suffix after its cursor has
   covered the removed prefix. A new or lagging inbox still requires recovery.
 - A finding that was never type-checked keeps its selection hold; only a
