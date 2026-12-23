@@ -154,7 +154,14 @@ def _compose_guard_drill(work, token):
             CONTROL=control,
         ):
             privacy_ghost_swap._service_guard()
-            _command([*command, "up", "--detach", "--wait", "--wait-timeout", "300"], timeout=360)
+            # The configuration contains only synthetic credentials. Ghost runs
+            # as UID 1000, while a CI runner may own this file under another UID.
+            configuration = directory / "secrets/ghost.production.json"
+            configuration.chmod(0o644)
+            try:
+                _command([*command, "up", "--detach", "--wait", "--wait-timeout", "300"], timeout=360)
+            finally:
+                configuration.chmod(0o600)
             privacy_ghost_swap._service_guard({"mysql": "running", "ghost": "running"})
             _command([*command, "stop", "--timeout", "60", "ghost"], timeout=180)
             privacy_ghost_swap._service_guard({"mysql": "running", "ghost": "stopped"})
