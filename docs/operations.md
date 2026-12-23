@@ -605,7 +605,8 @@ The tool drains the configured publisher jobs and locks the engine and job
 state. It verifies the case and source snapshot bindings, complete staged
 publisher trees, original feed and inbox head, remaining engine files,
 configured mounts, stopped
-services, and both image hold guards in network-disabled containers. It creates
+services, the viewer command and mounts, and both image hold guards in
+network-disabled containers. It creates
 durable cutover holds for the engine and publisher, then atomically exchanges
 each target with a verified replacement. The private transaction records the
 paths and checksums needed for forward recovery. Each original remains in a

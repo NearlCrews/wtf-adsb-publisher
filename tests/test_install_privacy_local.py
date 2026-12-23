@@ -41,6 +41,20 @@ class FakeRunner:
         }
 
 
+class ViewerRuntimeTests(unittest.TestCase):
+    def test_refuses_ambiguous_or_invalid_mounts(self):
+        bind = {"target": "/archive", "type": "bind", "source": "/private/archive", "read_only": True}
+        for value in (
+            None,
+            {"command": "serve", "volumes": []},
+            {"command": ["serve"], "volumes": [bind, bind]},
+            {"command": ["serve"], "volumes": [{**bind, "source": "relative"}]},
+            {"command": ["serve"], "volumes": [{**bind, "read_only": 1}]},
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                install._viewer_runtime(value)
+
+
 class PrivacyLocalInstallTests(unittest.TestCase):
     def setUp(self):
         self.publisher = publisher_tests.PublisherPrivacyTests(
@@ -107,6 +121,7 @@ class PrivacyLocalInstallTests(unittest.TestCase):
         self.assertEqual(result["components"], 5)
         transaction = Path(result["transaction"])
         record = json.loads((transaction / "transaction.json").read_text())
+        self.assertEqual(record["version"], 2)
         self.assertEqual(record["phase"], "held")
         for item in record["targets"]:
             scratch = Path(item["scratch"])
@@ -128,6 +143,18 @@ class PrivacyLocalInstallTests(unittest.TestCase):
         self.assertTrue(install.resume(self.runner, transaction, verify_only=True)["held"])
         self.assertEqual((transaction_file.read_bytes(), transaction_file.stat().st_ino), before_verify)
         self.assertEqual(install.resume(self.runner, transaction)["components"], 5)
+
+    def test_legacy_transaction_resumes_with_legacy_runtime_check(self):
+        result = self.install()
+        transaction = Path(result["transaction"])
+        transaction_file = transaction / "transaction.json"
+        record = json.loads(transaction_file.read_text())
+        record["version"] = 1
+        public_events.write_json_atomic(transaction_file, record, private=True)
+        with patch.object(install, "_runtime_preflight", return_value="a" * 64) as preflight:
+            self.assertTrue(install.resume(self.runner, transaction, verify_only=True)["held"])
+        self.assertTrue(preflight.called)
+        self.assertTrue(all(call.kwargs == {"legacy": True} for call in preflight.call_args_list))
 
     def test_interruption_after_each_atomic_exchange_resumes_forward(self):
         for interrupted_at in range(1, 6):
@@ -372,6 +399,10 @@ class PrivacyLocalInstallTests(unittest.TestCase):
                 {"target": "/config", "type": "bind", "source": str(config_dir)},
             ],
         }
+        viewer = {
+            "command": ["serve", "--config", "/config/receiver.toml"],
+            "volumes": list(engine["volumes"]),
+        }
         publisher = {
             "volumes": [{"target": "/feed", "source": str(self.fixture.feed), "read_only": True}],
             "environment": {"PUBLISHER_ACTIVATION_HOLD": "/control/activation.hold"},
@@ -383,13 +414,10 @@ class PrivacyLocalInstallTests(unittest.TestCase):
         )
         probes = []
         unknown_consumer = False
+        wrong_archive_mode = False
 
         def command(arguments, *, cwd=None, check=True):
             if arguments[:4] == ["docker", "compose", "config", "--format"]:
-                viewer = {
-                    "command": ["serve", "--config", "/config/receiver.toml"],
-                    "volumes": engine["volumes"],
-                }
                 return json.dumps({"services": {"engine": engine, "discoveries": viewer}}).encode()
             if arguments[:3] == ["docker", "image", "inspect"]:
                 return image.encode()
@@ -399,14 +427,18 @@ class PrivacyLocalInstallTests(unittest.TestCase):
                 return json.dumps([{"Mounts": [{"Type": "bind", "Source": str(self.fixture.feed)}]}]).encode()
             if arguments[:2] == ["docker", "inspect"]:
                 service = arguments[2].removesuffix("-container")
-                command_line = (
-                    engine["command"]
-                    if service == "engine"
-                    else ["serve", "--config", "/config/receiver.toml"]
-                )
+                selected = engine if service == "engine" else viewer
+                command_line = selected["command"]
                 mounts = [
-                    {"Destination": item["target"], "Type": "bind", "Source": item["source"]}
-                    for item in engine["volumes"]
+                    {
+                        "Destination": item["target"],
+                        "Type": "bind",
+                        "Source": item["source"],
+                        "RW": True
+                        if wrong_archive_mode and item["target"] == "/archive"
+                        else not item.get("read_only", False),
+                    }
+                    for item in selected["volumes"]
                 ]
                 return json.dumps(
                     [
@@ -444,6 +476,49 @@ class PrivacyLocalInstallTests(unittest.TestCase):
         self.assertEqual(len(probes), 2)
         self.assertTrue(all("--read-only" in probe and "--network" in probe for probe in probes))
         self.assertTrue(all("privacy-cutover.hold" in probe[-1] for probe in probes))
+        archive = self.root / "archive"
+        archive.mkdir(mode=0o700)
+        viewer["command"] += ["--archive", "/archive/writing.sqlite3", "--captured-at", "1791000000"]
+        viewer["volumes"].append(
+            {"target": "/archive", "type": "bind", "source": str(archive), "read_only": True}
+        )
+        arguments = (
+            self.runner,
+            self.root,
+            self.fixture.source,
+            journal,
+            identity,
+            self.fixture.feed,
+            "native",
+            "wtf_adsb-collection",
+            "files",
+        )
+        with patch.object(install, "_command", side_effect=command):
+            with_archive = RUNTIME_PREFLIGHT(*arguments)
+            self.assertNotEqual(with_archive, result)
+            viewer["volumes"].reverse()
+            self.assertEqual(RUNTIME_PREFLIGHT(*arguments), with_archive)
+            alternate = self.root / "alternate-archive"
+            alternate.mkdir(mode=0o700)
+            archive_mount = next(item for item in viewer["volumes"] if item["target"] == "/archive")
+            archive_mount["source"] = str(alternate)
+            self.assertNotEqual(RUNTIME_PREFLIGHT(*arguments), with_archive)
+            archive_mount["source"] = str(archive)
+        with patch.object(install, "_command", side_effect=command):
+            legacy_with_archive = RUNTIME_PREFLIGHT(*arguments, legacy=True)
+            self.assertEqual(probes[-2][-1], install.ENGINE_PRIVACY_PROBE_V1)
+            archive_mount["source"] = str(alternate)
+            self.assertEqual(RUNTIME_PREFLIGHT(*arguments, legacy=True), legacy_with_archive)
+            archive_mount["source"] = str(archive)
+        wrong_archive_mode = True
+        with patch.object(install, "_command", side_effect=command):
+            self.assertEqual(RUNTIME_PREFLIGHT(*arguments, legacy=True), legacy_with_archive)
+        with (
+            patch.object(install, "_command", side_effect=command),
+            self.assertRaisesRegex(ValueError, "container differs"),
+        ):
+            RUNTIME_PREFLIGHT(*arguments)
+        wrong_archive_mode = False
         unknown_consumer = True
         with (
             patch.object(install, "_command", side_effect=command),

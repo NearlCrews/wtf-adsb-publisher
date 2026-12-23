@@ -42,6 +42,95 @@ NAMES = ("producer", "journal", "identity", "feed", "state")
 TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+ENGINE_PRIVACY_PROBE_V1 = """import tempfile
+from pathlib import Path
+from unittest.mock import patch
+from wtf_adsb_engine import maintenance, viewer
+from wtf_adsb_engine.storage import Store
+with tempfile.TemporaryDirectory() as root:
+    path = Path(root)
+    (path / 'privacy-cutover.hold').touch()
+    try:
+        Store(path / 'engine.sqlite3', synthetic=True)
+    except ValueError as error:
+        assert 'privacy cutover' in str(error)
+    else:
+        raise SystemExit(1)
+    with patch('wtf_adsb_engine.runtime.configuration', return_value={'state_directory': root}):
+        try:
+            viewer.serve('unused')
+        except ValueError as error:
+            assert 'privacy cutover' in str(error)
+        else:
+            raise SystemExit(1)
+    with patch.object(maintenance, 'configuration', return_value={'state_directory': root}):
+        try:
+            maintenance.health('unused', readiness=True)
+        except ValueError as error:
+            assert 'privacy cutover' in str(error)
+        else:
+            raise SystemExit(1)
+"""
+ENGINE_PRIVACY_PROBE = """import http.client, sqlite3, tempfile, threading
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+from wtf_adsb_engine import maintenance, viewer
+from wtf_adsb_engine.analysis import app
+from wtf_adsb_engine.storage import Store
+
+def rejected(operation, text):
+    try:
+        operation()
+    except ValueError as error:
+        assert text in str(error)
+    else:
+        raise SystemExit(1)
+
+with tempfile.TemporaryDirectory() as root:
+    path = Path(root)
+    hold = path / 'privacy-cutover.hold'
+    hold.touch()
+    rejected(lambda: Store(path / 'engine.sqlite3', synthetic=True), 'privacy cutover')
+    with patch('wtf_adsb_engine.runtime.configuration', return_value={'state_directory': root}):
+        rejected(lambda: viewer.serve('unused'), 'privacy cutover')
+    with patch.object(maintenance, 'configuration', return_value={'state_directory': root}):
+        rejected(lambda: maintenance.health('unused', readiness=True), 'privacy cutover')
+    hold.unlink()
+    journal = path / 'journal.sqlite3'
+    app.initialize(journal)
+    with viewer.ViewerServer(('127.0.0.1', 0), journal, state_directory=path) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def health():
+                connection = http.client.HTTPConnection(*server.server_address, timeout=5)
+                try:
+                    connection.request('GET', '/wtf/health')
+                    response = connection.getresponse()
+                    response.read()
+                    return response.status
+                finally:
+                    connection.close()
+            assert health() == 200
+            hold.touch()
+            assert health() == 500
+            hold.unlink()
+        finally:
+            server.shutdown()
+            thread.join(5)
+    with closing(sqlite3.connect(journal)) as db, db:
+        db.execute('CREATE TABLE privacy_staging(held INTEGER)')
+    def open_view():
+        with viewer.connect(journal):
+            pass
+    rejected(lambda: maintenance.journal_info(journal), 'staged privacy database')
+    rejected(open_view, 'staged privacy database')
+    rejected(lambda: viewer.ViewerServer(('127.0.0.1', 0), journal), 'staged privacy database')
+    backup = path / 'refused.sqlite3'
+    rejected(lambda: maintenance.backup_journal(journal, backup), 'staged privacy database')
+    assert not backup.exists()
+"""
 
 
 def _command(arguments, *, cwd=None, check=True):
@@ -50,8 +139,55 @@ def _command(arguments, *, cwd=None, check=True):
     ).stdout
 
 
+def _viewer_runtime(viewer):
+    """Bind the viewer command and mounts, including any saved-writing archive."""
+    if not isinstance(viewer, dict):
+        raise StageError("Viewer runtime configuration is invalid")
+    command = viewer.get("command")
+    volumes = viewer.get("volumes", [])
+    if (
+        not isinstance(command, list)
+        or any(not isinstance(item, str) for item in command)
+        or not isinstance(volumes, list)
+        or any(not isinstance(item, dict) for item in volumes)
+    ):
+        raise StageError("Viewer runtime configuration is invalid")
+    mounts = []
+    for item in volumes:
+        target, kind, source, read_only = (
+            item.get("target"),
+            item.get("type"),
+            item.get("source"),
+            item.get("read_only", False),
+        )
+        if (
+            not isinstance(target, str)
+            or not target.startswith("/")
+            or ".." in Path(target).parts
+            or not isinstance(kind, str)
+            or (source is not None and not isinstance(source, str))
+            or (kind == "bind" and (not source or not Path(source).is_absolute()))
+            or type(read_only) is not bool
+        ):
+            raise StageError("Viewer runtime configuration is invalid")
+        mounts.append(item)
+    if len({item["target"] for item in mounts}) != len(mounts):
+        raise StageError("Viewer runtime configuration has duplicate mounts")
+    return {"command": command, "mounts": sorted(mounts, key=lambda item: item["target"])}
+
+
 def _runtime_preflight(
-    runner, compose_directory, producer, journal, identity, feed, pipeline, detector, output_name
+    runner,
+    compose_directory,
+    producer,
+    journal,
+    identity,
+    feed,
+    pipeline,
+    detector,
+    output_name,
+    *,
+    legacy=False,
 ):
     """Verify the stopped services, configured mounts, and actual image guards."""
     if (
@@ -79,6 +215,7 @@ def _runtime_preflight(
     ):
         raise StageError("Engine service does not use the supported configuration")
     viewer = services["discoveries"]
+    viewer_runtime = None if legacy else _viewer_runtime(viewer)
     viewer_mounts = {item.get("target"): item for item in viewer.get("volumes", [])}
     if (
         viewer.get("entrypoint") is not None
@@ -152,7 +289,13 @@ def _runtime_preflight(
         container = json.loads(_command(["docker", "inspect", identifier[0]]))[0]
         actual_mounts = {item.get("Destination"): item for item in container.get("Mounts", [])}
         expected_mounts = mounts if service == "engine" else viewer_mounts
-        required_mounts = ("/state", "/feed", "/config") if service == "engine" else ("/state", "/config")
+        required_mounts = (
+            ("/state", "/feed", "/config")
+            if service == "engine"
+            else ("/state", "/config")
+            if legacy
+            else tuple(target for target, item in viewer_mounts.items() if item.get("type") == "bind")
+        )
         if (
             container["State"]["Running"]
             or container["State"].get("Status") not in {"created", "exited"}
@@ -163,6 +306,11 @@ def _runtime_preflight(
                 actual_mounts.get(target, {}).get("Type") != "bind"
                 or Path(actual_mounts.get(target, {}).get("Source", "")).resolve()
                 != Path(expected_mounts[target]["source"]).resolve()
+                or (
+                    not legacy
+                    and actual_mounts.get(target, {}).get("RW")
+                    is not (not expected_mounts[target].get("read_only", False))
+                )
                 for target in required_mounts
             )
         ):
@@ -196,35 +344,6 @@ def _runtime_preflight(
                     for target in (feed.resolve(), producer.parent.resolve())
                 ):
                     raise StageError("A running container has a feed or engine state mount")
-    engine_probe = """import tempfile
-from pathlib import Path
-from unittest.mock import patch
-from wtf_adsb_engine import maintenance, viewer
-from wtf_adsb_engine.storage import Store
-with tempfile.TemporaryDirectory() as root:
-    path = Path(root)
-    (path / 'privacy-cutover.hold').touch()
-    try:
-        Store(path / 'engine.sqlite3', synthetic=True)
-    except ValueError as error:
-        assert 'privacy cutover' in str(error)
-    else:
-        raise SystemExit(1)
-    with patch('wtf_adsb_engine.runtime.configuration', return_value={'state_directory': root}):
-        try:
-            viewer.serve('unused')
-        except ValueError as error:
-            assert 'privacy cutover' in str(error)
-        else:
-            raise SystemExit(1)
-    with patch.object(maintenance, 'configuration', return_value={'state_directory': root}):
-        try:
-            maintenance.health('unused', readiness=True)
-        except ValueError as error:
-            assert 'privacy cutover' in str(error)
-        else:
-            raise SystemExit(1)
-"""
     publisher_probe = """import os, runpy, sys, tempfile
 from pathlib import Path
 with tempfile.TemporaryDirectory() as root:
@@ -239,6 +358,7 @@ with tempfile.TemporaryDirectory() as root:
     else:
         raise SystemExit(1)
 """
+    engine_probe = ENGINE_PRIVACY_PROBE_V1 if legacy else ENGINE_PRIVACY_PROBE
     for candidate, probe in ((image, engine_probe), (publisher_image, publisher_probe)):
         container = "wtf-adsb-privacy-guard-" + uuid.uuid4().hex
         try:
@@ -278,6 +398,7 @@ with tempfile.TemporaryDirectory() as root:
             "publisher_config": signature,
             "engine_config": config_sha256,
             "compose_directory": str(compose_directory),
+            **({"viewer": viewer_runtime} if not legacy else {}),
         }
     )
 
@@ -606,6 +727,7 @@ def _runtime_for_record(runner, record):
         record["pipeline"],
         record["detector"],
         record["output_name"],
+        **({"legacy": True} if record["version"] == 1 else {}),
     )
 
 
@@ -846,7 +968,7 @@ def install(
                 }
             )
         record = {
-            "version": 1,
+            "version": 2,
             "token": token,
             "phase": "installing",
             "activation_hold_sha256": _file_digest(hold),
@@ -887,7 +1009,7 @@ def resume(runner, transaction, *, verify_only=False):
             "evidence",
         }
         or type(record["version"]) is not int
-        or record["version"] != 1
+        or record["version"] not in {1, 2}
         or not isinstance(record["token"], str)
         or not TOKEN.fullmatch(record["token"])
         or transaction.name != "privacy-cutover-" + record["token"]

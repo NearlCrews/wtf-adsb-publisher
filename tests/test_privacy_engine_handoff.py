@@ -14,7 +14,7 @@ from pathlib import Path
 
 import test_privacy_replacement as fixtures
 
-from tools import stage_privacy_inbox, stage_privacy_producer
+from tools import install_privacy_local, stage_privacy_inbox, stage_privacy_producer
 from wtf_adsb_publisher import ingest, wire
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +56,23 @@ assert (feed / result['batches'][-1]['path']).read_bytes() == envelope + b'\n'
 
 
 class PrivacyEngineHandoffTests(unittest.TestCase):
+    def test_privacy_preflight_probe_checks_the_engine_guards(self):
+        configured = os.environ.get("WTF_ADSB_ENGINE_SOURCE")
+        engine = Path(configured) if configured else ROOT.parent / "wtf-adsb-engine/src"
+        if not (engine / "wtf_adsb_engine/viewer.py").is_file():
+            if configured:
+                self.fail("Configured engine source is unavailable")
+            self.skipTest("A sibling engine checkout is required for this cross-project test")
+        result = subprocess.run(
+            [sys.executable, "-c", install_privacy_local.ENGINE_PRIVACY_PROBE],
+            env={**os.environ, "PYTHONPATH": str(engine)},
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_replacement_batches_match_real_engine_and_accept_new_changes(self):
         configured = os.environ.get("WTF_ADSB_ENGINE_SOURCE")
         engine = Path(configured) if configured else ROOT.parent / "wtf-adsb-engine/src"

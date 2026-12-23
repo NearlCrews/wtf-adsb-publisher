@@ -144,6 +144,8 @@ versions, and evidence contract versions are tracked separately.
 
 ### Fixed
 
+- Local privacy cutover now binds the viewer command and mounts, checks their
+  actual access modes, and requires engine images that enforce viewer holds.
 - Privacy inventories now report unreadable directories and ambiguous or
   malformed archive entries instead of silently treating them as inspected.
   An incomplete scan saves its report and exits nonzero.
