@@ -7,6 +7,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 
@@ -15,6 +16,8 @@ sys.path.insert(0, str(ROOT))
 
 from tools import (
     privacy_ghost_baseline,  # noqa: E402
+    privacy_ghost_candidate,  # noqa: E402
+    stage_privacy_ghost_database,  # noqa: E402
     stage_privacy_publisher,  # noqa: E402
 )
 from tools import restore_ghost_backup as restore  # noqa: E402
@@ -39,6 +42,15 @@ def _wait_stopped(container):
     raise ValueError("Privacy guard did not stop the service")
 
 
+def _discard_isolated(token):
+    # This rehearsal never exchanges volumes, so token-labeled candidates
+    # cannot hold production data even if the process was interrupted.
+    for suffix in ("ghost", "server", "copy", "content-copy", "identity", "inspect"):
+        privacy_ghost_candidate._remove_container(privacy_ghost_candidate._name(token, suffix), token)
+    for suffix in ("mysql", "content"):
+        privacy_ghost_candidate._remove_volume(privacy_ghost_candidate._name(token, suffix), token)
+
+
 def main():
     base = ROOT / "artifacts/.ghost-privacy-fence-check"
     if any(path.is_symlink() for path in (base, *base.parents)):
@@ -47,9 +59,13 @@ def main():
     stage_privacy_publisher._private_directory(base)
     marker = base / "restore.json"
     with stage_privacy_publisher._file_lock(base / "check.lock"):
+        if marker.exists():
+            old, _ = restore._checked_marker(marker, base)
+            _discard_isolated(old["token"])
         restore.cleanup(marker, base)
         record = restore._token_marker(marker, base)
         token, work = record["token"], Path(record["workdir"])
+        identities = {}
         label = f"{restore.LABEL}={token}"
         network, mysql, ghost, mysql_volume, ghost_volume = (
             f"wtf-adsb-restore-{token}-{name}" for name in ("network", "mysql", "ghost", "data", "content")
@@ -60,13 +76,15 @@ def main():
             control.mkdir(mode=0o755)
             control.chmod(0o755)
             password = secrets.token_urlsafe(24)
+            ghost_password = secrets.token_urlsafe(24)
             (work / "password").write_text(password)
             (work / "mysql.env").write_text(
                 f"MYSQL_ROOT_PASSWORD={password}\nMYSQL_ROOT_HOST=%\nMYSQL_DATABASE=ghost\n"
+                f"MYSQL_USER=ghost\nMYSQL_PASSWORD={ghost_password}\n"
             )
             (work / "ghost.env").write_text(
                 f"url=http://127.0.0.1:2368\ndatabase__client=mysql\ndatabase__connection__host={mysql}\n"
-                f"database__connection__user=root\ndatabase__connection__password={password}\n"
+                f"database__connection__user=ghost\ndatabase__connection__password={ghost_password}\n"
                 "database__connection__database=ghost\n"
             )
             for path in (work / "password", work / "mysql.env", work / "ghost.env"):
@@ -145,7 +163,70 @@ def main():
                     sql + '"CREATE TABLE fence_fixture(id INT); INSERT INTO fence_fixture VALUES(7)"',
                 ]
             )
+            _command(
+                [
+                    "docker",
+                    "exec",
+                    "-u",
+                    "0",
+                    ghost,
+                    "sh",
+                    "-eu",
+                    "-c",
+                    "mkdir -p /var/lib/ghost/content/images && printf sensitive > /var/lib/ghost/content/images/privacy-fixture.txt",
+                ]
+            )
+            _command(
+                [
+                    "docker",
+                    "exec",
+                    "-u",
+                    "0",
+                    mysql,
+                    "sh",
+                    "-eu",
+                    "-c",
+                    sql
+                    + '"CREATE DATABASE retained_fixture; CREATE TABLE retained_fixture.item(id INT); INSERT INTO retained_fixture.item VALUES(42)"',
+                ]
+            )
             _command(["docker", "stop", "--time", "60", ghost], timeout=180)
+            source_content = _command(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--pull=never",
+                    "--network=none",
+                    "--label",
+                    label,
+                    "--mount",
+                    f"type=volume,source={ghost_volume},target=/source,readonly,volume-nocopy",
+                    "--entrypoint",
+                    "tar",
+                    restore.MYSQL,
+                    "--hard-dereference",
+                    "-czf",
+                    "-",
+                    "-C",
+                    "/source",
+                    ".",
+                ],
+                timeout=180,
+            )
+            held_content = work / "candidate-content.tar.gz"
+            removed = False
+            with tarfile.open(fileobj=io.BytesIO(source_content), mode="r:gz") as source_archive:
+                with tarfile.open(held_content, "w:gz") as destination_archive:
+                    for member in source_archive:
+                        if member.name == "./images/privacy-fixture.txt":
+                            removed = True
+                            continue
+                        with source_archive.extractfile(member) if member.isfile() else io.BytesIO() as data:
+                            destination_archive.addfile(member, data if member.isfile() else None)
+            held_content.chmod(0o600)
+            if not removed:
+                raise ValueError("Synthetic Ghost content fixture was not found")
             dump = (
                 'MYSQL_PWD="$(cat /run/restore-password)"; export MYSQL_PWD; '
                 "exec mysqldump --user=root --single-transaction --quick --no-tablespaces "
@@ -189,6 +270,114 @@ def main():
                 ]
             )
             _command(["docker", "stop", "--time", "60", mysql], timeout=180)
+            held_sql = work / "candidate.sql.gz"
+            held_sql.write_bytes(
+                gzip.compress(stage_privacy_ghost_database.HELD_SQL_PREFIX + gzip.decompress(changed))
+            )
+            held_sql.chmod(0o600)
+            candidate = privacy_ghost_candidate.prepare_mysql(
+                mysql_volume, held_sql, work / "password", token, record_identity=identities.__setitem__
+            )
+            content_candidate = privacy_ghost_candidate.prepare_content(
+                held_content, token, record_identity=identities.__setitem__
+            )
+            if not candidate["held"]:
+                raise ValueError("Synthetic MySQL candidate is not held")
+            candidate_server = privacy_ghost_candidate._name(token, "server")
+            _command(
+                [
+                    "docker",
+                    "run",
+                    "--detach",
+                    "--name",
+                    candidate_server,
+                    "--label",
+                    label,
+                    "--label",
+                    privacy_ghost_candidate._label(token),
+                    "--network",
+                    network,
+                    "--mount",
+                    f"type=volume,source={candidate['volume']},target=/var/lib/mysql,volume-nocopy",
+                    "--mount",
+                    f"type=bind,source={work / 'password'},target=/run/restore-password,readonly",
+                    restore.MYSQL,
+                    "mysqld",
+                    "--event-scheduler=OFF",
+                ]
+            )
+            candidate_ping = 'MYSQL_PWD="$(cat /run/restore-password)"; export MYSQL_PWD; exec mysqladmin --protocol=socket --user=root ping --silent'
+            restore._wait(
+                ["docker", "exec", "-u", "0", candidate_server, "sh", "-eu", "-c", candidate_ping],
+                "Prepared MySQL did not start",
+            )
+            candidate_sql = 'MYSQL_PWD="$(cat /run/restore-password)"; export MYSQL_PWD; exec mysql --protocol=socket --user=root ghost -N -e "SELECT id FROM fence_fixture"'
+            if (
+                _command(
+                    ["docker", "exec", "-u", "0", candidate_server, "sh", "-eu", "-c", candidate_sql]
+                ).strip()
+                != b"8"
+            ):
+                raise ValueError("Prepared MySQL does not contain the sanitized synthetic database")
+            retained = 'MYSQL_PWD="$(cat /run/restore-password)"; export MYSQL_PWD; exec mysql --protocol=socket --user=root retained_fixture -N -e "SELECT id FROM item"'
+            if (
+                _command(["docker", "exec", "-u", "0", candidate_server, "sh", "-eu", "-c", retained]).strip()
+                != b"42"
+            ):
+                raise ValueError("Prepared MySQL lost an unrelated database")
+            candidate_env = work / "candidate-ghost.env"
+            candidate_env.write_text(
+                f"url=http://127.0.0.1:2368\ndatabase__client=mysql\ndatabase__connection__host={candidate_server}\n"
+                f"database__connection__user=ghost\ndatabase__connection__password={ghost_password}\n"
+                "database__connection__database=ghost\n"
+            )
+            candidate_env.chmod(0o600)
+            candidate_ghost = privacy_ghost_candidate._name(token, "ghost")
+            _command(
+                [
+                    "docker",
+                    "run",
+                    "--detach",
+                    "--name",
+                    candidate_ghost,
+                    "--label",
+                    label,
+                    "--label",
+                    privacy_ghost_candidate._label(token),
+                    "--network",
+                    network,
+                    "--env-file",
+                    str(candidate_env),
+                    "--mount",
+                    f"type=volume,source={content_candidate['volume']},target=/var/lib/ghost/content,volume-nocopy",
+                    restore.GHOST,
+                ]
+            )
+            restore._wait(
+                ["docker", "exec", candidate_ghost, "node", "-e", probe],
+                "Prepared Ghost did not start",
+                timeout=300,
+            )
+            _command(
+                [
+                    "docker",
+                    "exec",
+                    candidate_ghost,
+                    "sh",
+                    "-eu",
+                    "-c",
+                    "test ! -e /var/lib/ghost/content/images/privacy-fixture.txt",
+                ]
+            )
+            _command(["docker", "rm", "--force", candidate_ghost], timeout=180)
+            _command(["docker", "rm", "--force", candidate_server], timeout=180)
+            try:
+                privacy_ghost_candidate.cleanup(token, identities={**identities, "mysql": "0:0"})
+            except ValueError:
+                pass
+            else:
+                raise ValueError("Privacy cleanup accepted a different volume identity")
+            privacy_ghost_candidate.cleanup(token, identities=identities)
             (control / "cutover.hold").touch(mode=0o600)
             for container in (mysql, ghost):
                 _command(["docker", "start", container])
@@ -217,7 +406,19 @@ def main():
             )
             if result.strip() != b"7":
                 raise ValueError("Synthetic database data did not survive recovery")
+            _command(
+                [
+                    "docker",
+                    "exec",
+                    ghost,
+                    "sh",
+                    "-eu",
+                    "-c",
+                    "test -f /var/lib/ghost/content/images/privacy-fixture.txt",
+                ]
+            )
         finally:
+            _discard_isolated(token)
             restore.cleanup(marker, base)
     print("Isolated Ghost and MySQL privacy fences and recovery passed.")
 
