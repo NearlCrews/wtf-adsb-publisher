@@ -239,15 +239,62 @@ def stage(runner, transaction, bundle, destination):
     return {"held": True, "binding_changes": prepared["old_binding_sha256"] != prepared["new_binding_sha256"]}
 
 
+def verify(runner, transaction, bundle, candidate):
+    """Regenerate the held transition and compare it with all its inputs."""
+    transaction, bundle, candidate = (Path(path).absolute() for path in (transaction, bundle, candidate))
+    publisher._private_directory(candidate)
+    names = {"engine.sqlite3", "receipt.json"}
+    if {path.name for path in candidate.iterdir()} != names:
+        raise StageError("Invalid held producer transition inventory")
+    paths = [candidate / name for name in sorted(names)]
+    paths.extend(
+        (
+            transaction / "transaction.json",
+            *(bundle / name for name in ("receiver.toml", "aircraft-exclusions.json", "receipt.json")),
+        )
+    )
+    for path in paths:
+        producer._private_file(path)
+    before = {path: ledger._signature(path) for path in paths}
+    if len(before) != len(paths) or len({value[:2] for value in before.values()}) != len(paths):
+        raise StageError("Privacy transition verification inputs must be distinct")
+    with tempfile.TemporaryDirectory(prefix=".privacy-transition-check-", dir=candidate.parent) as temporary:
+        expected = Path(temporary) / "expected"
+        stage(runner, transaction, bundle, expected)
+        for name in names:
+            if replacement._digest(candidate / name) != replacement._digest(expected / name):
+                raise StageError("Held producer transition differs from its inputs")
+        receipt = publisher._read_json(expected / "receipt.json")
+        publisher._private_directory(candidate)
+        if {path.name for path in candidate.iterdir()} != names:
+            raise StageError("Held producer transition inventory changed during verification")
+        for path in before:
+            producer._private_file(path)
+        if any(ledger._signature(path) != signature for path, signature in before.items()):
+            raise StageError("A privacy transition verification input changed")
+    return receipt
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("jobs-config", "transaction", "bundle", "destination"):
+    for name in ("jobs-config", "transaction", "bundle"):
         parser.add_argument("--" + name, required=True, type=Path)
+    operation = parser.add_mutually_exclusive_group(required=True)
+    operation.add_argument("--destination", type=Path)
+    operation.add_argument("--verify-candidate", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
     try:
         runner = jobs.Runner(jobs.load_config(args.jobs_config))
-        print(json.dumps(stage(runner, args.transaction, args.bundle, args.destination), sort_keys=True))
+        if args.verify_candidate:
+            receipt = verify(runner, args.transaction, args.bundle, args.verify_candidate)
+            result = {
+                "held": True,
+                "binding_changes": receipt["old_binding_sha256"] != receipt["new_binding_sha256"],
+            }
+        else:
+            result = stage(runner, args.transaction, args.bundle, args.destination)
+        print(json.dumps(result, sort_keys=True))
     except StageError as error:
         print(f"Privacy transition staging stopped: {error}.", file=sys.stderr)
         return 1

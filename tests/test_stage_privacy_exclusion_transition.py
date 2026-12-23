@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -127,6 +128,60 @@ class ExclusionTransitionTests(unittest.TestCase):
             self.stage()
         self.assertFalse(self.destination.exists())
 
+    def test_verification_regenerates_the_candidate_without_changing_held_inputs(self):
+        self.stage()
+        paths = [self.fixture.source, self.transaction / "transaction.json", *self.destination.iterdir()]
+        before = {path: path.read_bytes() for path in paths}
+        receipt = transition.verify(self.local.runner, self.transaction, self.bundle, self.destination)
+        self.assertEqual(receipt, json.loads((self.destination / "receipt.json").read_text()))
+        self.assertEqual(before, {path: path.read_bytes() for path in paths})
+        self.assertTrue(receipt["held"])
+
+    def test_verification_rejects_changed_candidate_even_with_updated_receipt(self):
+        self.stage()
+        candidate = self.destination / "engine.sqlite3"
+        with closing(sqlite3.connect(candidate)) as db, db:
+            db.execute("DELETE FROM records WHERE event_id=?", (self.fixture.other,))
+        path = self.destination / "receipt.json"
+        receipt = json.loads(path.read_text())
+        receipt["producer_sha256"] = transition.replacement._digest(candidate)
+        path.write_bytes(wire.canonical(receipt) + b"\n")
+        with self.assertRaisesRegex(ValueError, "differs from its inputs"):
+            transition.verify(self.local.runner, self.transaction, self.bundle, self.destination)
+
+    def test_verification_rejects_unexpected_files_and_changed_inputs(self):
+        self.stage()
+        unexpected = self.destination / "unexpected"
+        unexpected.write_text("unexpected")
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            transition.verify(self.local.runner, self.transaction, self.bundle, self.destination)
+        unexpected.unlink()
+        original = transition.stage
+
+        def change_after_regeneration(*args, **kwargs):
+            result = original(*args, **kwargs)
+            with (self.destination / "engine.sqlite3").open("ab") as stream:
+                stream.write(b"changed")
+            return result
+
+        with patch.object(transition, "stage", side_effect=change_after_regeneration):
+            with self.assertRaisesRegex(ValueError, "differs from its inputs"):
+                transition.verify(self.local.runner, self.transaction, self.bundle, self.destination)
+
+    def test_verification_rejects_hard_linked_inputs(self):
+        self.stage()
+        receipt = self.destination / "receipt.json"
+        receipt.unlink()
+        os.link(self.bundle / "receipt.json", receipt)
+        with self.assertRaisesRegex(ValueError, "inputs must be distinct"):
+            transition.verify(self.local.runner, self.transaction, self.bundle, self.destination)
+
+    def test_verification_rechecks_the_local_hold(self):
+        self.stage()
+        self.local.publisher.hold.with_name("privacy-cutover.hold").unlink()
+        with self.assertRaisesRegex(ValueError, "hold is missing"):
+            transition.verify(self.local.runner, self.transaction, self.bundle, self.destination)
+
     def test_missing_local_hold_cannot_produce_a_candidate(self):
         self.local.publisher.hold.with_name("privacy-cutover.hold").unlink()
         with self.assertRaisesRegex(ValueError, "hold is missing"):
@@ -239,6 +294,31 @@ class ExclusionTransitionTests(unittest.TestCase):
             self.assertEqual(transition.main(), 1)
         self.assertIn("CalledProcessError", output.getvalue())
         self.assertNotIn("sensitive-command-argument", output.getvalue())
+
+    def test_cli_can_verify_an_existing_candidate(self):
+        arguments = [
+            "stage_privacy_exclusion_transition.py",
+            "--jobs-config",
+            "/private/jobs.json",
+            "--transaction",
+            "/private/transaction",
+            "--bundle",
+            "/private/bundle",
+            "--verify-candidate",
+            "/private/candidate",
+        ]
+        output = io.StringIO()
+        receipt = {"old_binding_sha256": "a" * 64, "new_binding_sha256": "b" * 64}
+        with (
+            patch.object(sys, "argv", arguments),
+            patch.object(sys, "stdout", output),
+            patch.object(transition.jobs, "load_config", return_value={}),
+            patch.object(transition.jobs, "Runner", return_value=object()),
+            patch.object(transition, "verify", return_value=receipt) as verify,
+        ):
+            self.assertEqual(transition.main(), 0)
+        self.assertTrue(verify.called)
+        self.assertEqual(json.loads(output.getvalue()), {"held": True, "binding_changes": True})
 
 
 if __name__ == "__main__":

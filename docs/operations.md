@@ -515,6 +515,18 @@ leave a private `.privacy-transition-*` directory beside the destination.
 The candidate cannot be activated until the remaining copies, policy, and hold
 release are coordinated.
 
+Before using a staged transition in a later cutover step, verify it against the
+same held local transaction and exclusion bundle:
+
+```sh
+.venv/bin/python tools/stage_privacy_exclusion_transition.py --jobs-config /private/config/jobs.json --transaction /private/transactions/privacy-cutover-TRANSACTION_ID --bundle /private/exclusion-staging --verify-candidate /private/transition-staging
+```
+
+Verification regenerates the candidate and compares its producer and receipt
+byte for byte while rechecking the held transaction and source inputs. It does
+not install the policy or producer. An interruption can leave a private
+`.privacy-transition-check-*` directory beside the candidate.
+
 ## Stage a publisher ledger for privacy removal
 
 `tools/stage_privacy_ledger.py` prepares a separately held ledger for the same
