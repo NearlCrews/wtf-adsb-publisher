@@ -96,7 +96,7 @@ def cleanup(marker, allowed_root):
     selector = f"{LABEL}={value['token']}"
     containers = _command(["docker", "ps", "-aq", "--filter", "label=" + selector]).decode().split()
     if containers:
-        _command(["docker", "rm", "-f", *containers], timeout=180)
+        _command(["docker", "rm", "-f", "-v", *containers], timeout=180)
     volumes = _command(["docker", "volume", "ls", "-q", "--filter", "label=" + selector]).decode().split()
     if volumes:
         _command(["docker", "volume", "rm", *volumes], timeout=180)

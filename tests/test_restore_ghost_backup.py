@@ -166,6 +166,21 @@ class GhostRestoreTests(unittest.TestCase):
         self.assertIn(["docker", "volume", "rm", "temporary-volume"], commands)
         self.assertFalse(self.marker.exists())
 
+    def test_cleanup_removes_anonymous_volumes_with_their_containers(self):
+        value = restore._token_marker(self.marker, self.backup_root)
+        Path(value["workdir"]).mkdir()
+        commands = []
+
+        def command(args, **_kwargs):
+            commands.append(args)
+            return b"temporary-mysql\ntemporary-ghost\n" if args[:2] == ["docker", "ps"] else b""
+
+        with patch.object(restore, "_command", side_effect=command):
+            self.assertTrue(restore.cleanup(self.marker, self.root))
+        # The MySQL image declares a data volume. Without -v, Docker keeps an unlabeled
+        # copy that the volume label filter cannot find.
+        self.assertIn(["docker", "rm", "-f", "-v", "temporary-mysql", "temporary-ghost"], commands)
+
     def test_cleanup_accepts_only_one_of_the_configured_backup_roots(self):
         other = self.root / "automatic"
         other.mkdir()
