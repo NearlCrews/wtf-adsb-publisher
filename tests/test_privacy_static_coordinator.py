@@ -1,0 +1,153 @@
+"""Static installation remains bound to the held local and Ghost case."""
+
+import hashlib
+import json
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from tests import test_receive_autopilot as static_fixtures
+from tests import test_stage_privacy_ghost_database as database_fixtures
+from tools import privacy_ghost_coordinator as coordinator
+from tools import privacy_ghost_receive as remote
+from tools import stage_privacy_replacement as replacement
+from wtf_adsb_publisher import wire
+
+
+class StaticCoordinatorTests(unittest.TestCase):
+    def setUp(self):
+        source = database_fixtures.GhostDatabaseStagingTests(
+            "test_present_post_matches_inventory_and_rejects_changes"
+        )
+        source.setUp()
+        self.addCleanup(source.doCleanups)
+        self.source = source
+        static = static_fixtures.PrivacyInstallation(
+            "test_install_checks_assembled_site_and_blocks_normal_releases"
+        )
+        static.setUp()
+        self.addCleanup(static.doCleanups)
+        self.static = static
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.token = "a" * 32
+        self.transaction = root / ("privacy-cutover-" + self.token)
+        self.transaction.mkdir(mode=0o700)
+        self.hold = root / "activation.hold"
+        self.hold.touch(mode=0o600)
+        self.runner = SimpleNamespace(config={"activation_hold": str(self.hold)})
+        record = {
+            "evidence": [
+                {"name": "case", "path": str(source.case)},
+                {"name": "ghost_ownership", "path": str(source.ownership)},
+            ]
+        }
+        (self.transaction / "transaction.json").write_text(json.dumps(record))
+        (self.transaction / "transaction.json").chmod(0o600)
+        self.package = root / "package.tar"
+        self.package.write_bytes(b"synthetic package")
+        self.package.chmod(0o600)
+        self.package_digest = hashlib.sha256(self.package.read_bytes()).hexdigest()
+        self.digest, data = static.archive()
+        self.archive = root / "release.tar.gz"
+        self.archive.write_bytes(data)
+        self.archive.chmod(0o600)
+        self.manifest = {
+            "local_transaction_token": self.token,
+            "local_transaction_sha256": "b" * 64,
+            "case_sha256": replacement._digest(source.case),
+            "ghost_ownership_sha256": replacement._digest(source.ownership),
+            "assessment_sha256": replacement._digest(source.assessment),
+        }
+        patcher = patch.object(
+            coordinator, "_local_evidence", side_effect=lambda *_: (self.manifest.copy(), {})
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def install(self, transport):
+        return coordinator.install_site(
+            self.runner,
+            self.transaction,
+            self.package,
+            self.package_digest,
+            self.source.assessment,
+            self.archive,
+            self.digest,
+            transport,
+        )
+
+    def test_synthetic_case_reaches_ghost_guard_and_static_receiver(self):
+        calls = []
+
+        @contextmanager
+        def held(*_args):
+            calls.append("held")
+            yield
+            calls.append("rechecked")
+
+        def transport(phase, evidence, stream):
+            self.assertEqual(phase, "site-install")
+            self.assertEqual(evidence["case_sha256"], self.manifest["case_sha256"])
+            return remote.run_phase(phase, stream=stream, **evidence)
+
+        with (
+            patch.object(remote.exchange, "held_exchange", side_effect=held),
+            patch.object(remote, "_static_receiver", return_value=static_fixtures.receive),
+            patch.object(static_fixtures.receive, "reload_preview"),
+            patch.dict("sys.modules", {"privacy_site_retire": static_fixtures.privacy}),
+        ):
+            result = self.install(transport)
+        self.assertEqual(calls, ["held", "rechecked"])
+        self.assertTrue(result["healthy"])
+        self.assertEqual(result["sha256"], self.digest)
+        self.assertTrue((self.static.root / "privacy-release.hold").is_file())
+
+    def test_changed_case_or_assessment_cannot_reach_remote(self):
+        calls = []
+        self.manifest["assessment_sha256"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "differs"):
+            self.install(lambda *args: calls.append(args))
+        self.assertEqual(calls, [])
+
+    def test_evidence_change_fails_closed(self):
+        def change(_phase, _binding, stream):
+            header = json.loads(stream.readline())
+            self.source.assessment.write_text(self.source.assessment.read_text() + " ")
+            request = header["request"]
+            return {
+                "sha256": self.digest,
+                "healthy": True,
+                "files": 3,
+                "privacy_case_sha256": wire.digest({key: sorted(value) for key, value in request.items()}),
+                "privacy_site_sha256": "c" * 64,
+            }
+
+        with self.assertRaisesRegex(ValueError, "evidence changed"):
+            self.install(change)
+
+    def test_invalid_site_receipt_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "invalid privacy installation receipt"):
+            self.install(lambda *_: {"healthy": True})
+
+    def test_evidence_changed_during_preflight_never_reaches_remote(self):
+        original = coordinator.static_release.verify
+        calls = []
+
+        def change(*args):
+            result = original(*args)
+            self.source.assessment.write_text(self.source.assessment.read_text() + " ")
+            return result
+
+        with patch.object(coordinator.static_release, "verify", side_effect=change):
+            with self.assertRaisesRegex(ValueError, "changed before"):
+                self.install(lambda *args: calls.append(args))
+        self.assertEqual(calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

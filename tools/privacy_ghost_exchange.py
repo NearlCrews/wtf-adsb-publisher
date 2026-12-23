@@ -5,6 +5,8 @@ This leaves both services stopped and originals quarantined. It does not
 publish a replacement site or complete privacy erasure.
 """
 
+from contextlib import contextmanager
+
 from tools import privacy_ghost_baseline as baseline
 from tools import privacy_ghost_payloads as payloads
 from tools import privacy_ghost_prepare as prepare
@@ -78,3 +80,54 @@ def exchange(transaction, token, package_sha256, case_sha256, local_sha256):
             )
         _validate_plan(transaction, token, package_sha256, case_sha256, manifest, source, candidates)
         return swap.install(transaction, token)
+
+
+@contextmanager
+def held_exchange(transaction, token, package_sha256, case_sha256, local_sha256):
+    """Keep the Ghost coordination and backup locks while verifying held volumes."""
+    swap._require_root()
+    transaction = swap._transaction(transaction, token)
+    with publisher._file_lock(transaction / "coordinator.lock"):
+        with publisher._file_lock(swap.BACKUP_LOCK):
+
+            def check():
+                quiesce._docker_guard()
+                manifest, source, candidates = _evidence(
+                    transaction, token, package_sha256, case_sha256, local_sha256
+                )
+                record = _validate_plan(
+                    transaction, token, package_sha256, case_sha256, manifest, source, candidates
+                )
+                if record["phase"] != "held":
+                    raise ValueError("Ghost exchange is not held")
+                swap._control(transaction, token, package_sha256, case_sha256, manifest["guard_sha256"])
+                swap._service_guard()
+                if swap._configuration() != record["configuration"]:
+                    raise ValueError("Ghost cutover configuration changed")
+                paths = swap._paths(token)
+                anchor_id = swap._anchor(token, create=False)
+                swap._unused(paths, anchor_id=anchor_id)
+                for kind in ("mysql", "content"):
+                    _, _, left, right = paths[kind]
+                    if swap._state(kind, record["components"][kind], left, right) != "exchanged":
+                        raise ValueError("Ghost volume exchange is incomplete")
+                swap._control(transaction, token, package_sha256, case_sha256, manifest["guard_sha256"])
+                swap._service_guard()
+                if swap._configuration() != record["configuration"]:
+                    raise ValueError("Ghost cutover configuration changed")
+                swap._unused(paths, anchor_id=anchor_id)
+                return record
+
+            before = check()
+            try:
+                yield
+            finally:
+                if check() != before:
+                    raise ValueError("Ghost exchange changed during coordination")
+
+
+def verify(transaction, token, package_sha256, case_sha256, local_sha256):
+    """Verify an already completed exchange without moving or starting anything."""
+    with held_exchange(transaction, token, package_sha256, case_sha256, local_sha256):
+        pass
+    return {"held": True, "exchanged": 2}

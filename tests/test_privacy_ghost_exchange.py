@@ -68,6 +68,7 @@ class GhostExchangeTests(unittest.TestCase):
         jobs.private_json(
             self.transaction / "volume-swap.json",
             {
+                "phase": "held",
                 "package_sha256": self.package,
                 "case_sha256": self.case,
                 "guard_sha256": self.guard,
@@ -105,6 +106,55 @@ class GhostExchangeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not ready"):
             self.exchange()
         self.assertFalse((self.transaction / "volume-swap.json").exists())
+
+    def test_verify_requires_both_exchanges_and_never_installs(self):
+        self.make_plan()
+        paths = {kind: ("live", "candidate", self.root, self.root) for kind in ("mysql", "content")}
+        with (
+            patch.object(swap, "_service_guard"),
+            patch.object(swap, "_configuration", return_value=self.source["configuration"]),
+            patch.object(swap, "_paths", return_value=paths),
+            patch.object(swap, "_anchor", return_value="anchor") as anchor,
+            patch.object(swap, "_unused"),
+            patch.object(swap, "_state", return_value="exchanged") as state,
+        ):
+            result = exchange.verify(self.transaction, self.token, self.package, self.case, self.local)
+            self.assertEqual(result, {"held": True, "exchanged": 2})
+            self.assertEqual(anchor.call_count, 2)
+            anchor.assert_called_with(self.token, create=False)
+            self.assertEqual(state.call_count, 4)
+            self.assertEqual(self.installs, 0)
+            state.return_value = "original"
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                exchange.verify(self.transaction, self.token, self.package, self.case, self.local)
+            self.assertEqual(self.installs, 0)
+
+    def test_held_exchange_rechecks_its_evidence_after_the_caller(self):
+        self.make_plan()
+        paths = {kind: ("live", "candidate", self.root, self.root) for kind in ("mysql", "content")}
+        with (
+            patch.object(swap, "_service_guard"),
+            patch.object(swap, "_configuration", return_value=self.source["configuration"]),
+            patch.object(swap, "_paths", return_value=paths),
+            patch.object(swap, "_anchor", return_value="anchor"),
+            patch.object(swap, "_unused"),
+            patch.object(swap, "_state", return_value="exchanged"),
+        ):
+            with self.assertRaisesRegex(ValueError, "held candidates"):
+                with exchange.held_exchange(
+                    self.transaction, self.token, self.package, self.case, self.local
+                ):
+                    self.candidates["digests"]["content"] = "1" * 64
+
+    def test_verify_rejects_a_prepared_but_unfinished_exchange(self):
+        self.make_plan()
+        path = self.transaction / "volume-swap.json"
+        record = exchange.publisher._read_json(path)
+        record["phase"] = "prepared"
+        jobs.private_json(path, record)
+        with self.assertRaisesRegex(ValueError, "not held"):
+            exchange.verify(self.transaction, self.token, self.package, self.case, self.local)
+        self.assertEqual(self.installs, 0)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
 """Bind a remote held Ghost phase to a verified local privacy transaction.
 
 The supplied transport must authenticate the website and invoke the matching
-root-owned receiver. This module never releases a hold, publishes a site, or
-claims that retained and external copies have been erased.
+root-owned receiver. A checked static installation remains held. This module
+never releases a hold or claims that retained and external copies are erased.
 """
 
 import argparse
@@ -10,12 +10,15 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
+import tempfile
 from pathlib import Path
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import install_privacy_local as local
+from tools import prepare_privacy_static as static_request
 from tools import privacy_ghost_baseline as baseline
 from tools import privacy_ghost_candidate as candidate
 from tools import run_container_job as jobs
@@ -23,8 +26,10 @@ from tools import stage_privacy_ledger as ledger
 from tools import stage_privacy_producer as producer
 from tools import stage_privacy_publisher as publisher
 from tools import stage_privacy_replacement as replacement
+from tools import verify_privacy_static_release as static_release
+from wtf_adsb_publisher import wire
 
-PHASES = {"receive", "begin", "quiesce", "prepare", "exchange"}
+PHASES = {"receive", "begin", "quiesce", "prepare", "exchange", "verify-exchange"}
 
 
 def _local_evidence(runner, transaction, package, expected_sha256):
@@ -61,6 +66,7 @@ def _reply(phase, value):
         "quiesce": {"held": True, "stopped": True},
         "prepare": {"held": True, "candidates": 2},
         "exchange": {"held": True, "exchanged": 2},
+        "verify-exchange": {"held": True, "exchanged": 2},
     }[phase]
     if not isinstance(value, dict) or any(
         type(value.get(k)) is not type(v) or value.get(k) != v for k, v in expected.items()
@@ -103,6 +109,88 @@ def run_phase(runner, transaction, package, expected_sha256, phase, transport):
     return result
 
 
+def install_site(
+    runner, transaction, package, expected_sha256, assessment, archive, release_sha256, transport
+):
+    """Bind a scanned static release to the locally held and remote Ghost cases."""
+    if not callable(transport):
+        raise ValueError("Invalid Ghost coordination transport")
+    transaction, package, assessment, archive = (
+        Path(path).absolute() for path in (transaction, package, assessment, archive)
+    )
+    manifest, before = _local_evidence(runner, transaction, package, expected_sha256)
+    record = publisher._read_json(transaction / "transaction.json")
+    evidence = {item["name"]: item for item in record["evidence"]}
+    case, ownership = Path(evidence["case"]["path"]), Path(evidence["ghost_ownership"]["path"])
+    hold = Path(runner.config["activation_hold"]).absolute()
+    paths = (case, ownership, assessment, archive, hold)
+    for path in paths:
+        producer._private_file(path)
+    signatures = {path: ledger._signature(path) for path in paths}
+    if (
+        replacement._digest(case) != manifest["case_sha256"]
+        or replacement._digest(ownership) != manifest["ghost_ownership_sha256"]
+        or replacement._digest(assessment) != manifest["assessment_sha256"]
+    ):
+        raise ValueError("Static privacy evidence differs from the held Ghost package")
+    token = manifest["local_transaction_token"]
+    binding = {
+        "token": token,
+        "package_sha256": expected_sha256,
+        "case_sha256": manifest["case_sha256"],
+        "local_sha256": manifest["local_transaction_sha256"],
+    }
+    with tempfile.TemporaryDirectory(prefix="privacy-static-") as temporary:
+        request_path = Path(temporary) / "request.json"
+        static_request.prepare(case, ownership, assessment, hold, request_path)
+        checked = static_release.verify(request_path, hold, archive, release_sha256)
+        request = publisher._read_json(request_path, static_request.MAX_REQUEST)
+        header = wire.canonical({"request": request, "release_sha256": release_sha256}) + b"\n"
+        if len(header) > static_request.MAX_REQUEST:
+            raise ValueError("Static privacy installation exceeds its request limit")
+        with tempfile.TemporaryFile(mode="w+b", dir=archive.parent) as stream:
+            stream.write(header)
+            with archive.open("rb") as source:
+                size = 0
+                while chunk := source.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > static_release.receiver.MAX_ARCHIVE_BYTES:
+                        raise ValueError("Static privacy release exceeds its size limit")
+                    stream.write(chunk)
+            stream.flush()
+            stream.seek(0)
+            ready_manifest, ready = _local_evidence(runner, transaction, package, expected_sha256)
+            if (
+                ready_manifest != manifest
+                or ready != before
+                or any(ledger._signature(path) != signature for path, signature in signatures.items())
+            ):
+                raise ValueError("Local privacy evidence changed before static installation")
+            try:
+                result = transport("site-install", binding, stream)
+            finally:
+                after_manifest, after = _local_evidence(runner, transaction, package, expected_sha256)
+                if (
+                    after_manifest != manifest
+                    or after != before
+                    or any(ledger._signature(path) != signature for path, signature in signatures.items())
+                ):
+                    raise ValueError("Local privacy evidence changed during static installation")
+    if (
+        not isinstance(result, dict)
+        or set(result) != {"sha256", "healthy", "files", "privacy_case_sha256", "privacy_site_sha256"}
+        or result["sha256"] != release_sha256
+        or result["healthy"] is not True
+        or type(result["files"]) is not int
+        or result["files"] < 1
+        or result["privacy_case_sha256"] != checked["case_sha256"]
+        or not isinstance(result["privacy_site_sha256"], str)
+        or not local.DIGEST.fullmatch(result["privacy_site_sha256"])
+    ):
+        raise ValueError("Static receiver returned an invalid privacy installation receipt")
+    return result
+
+
 def main():
     from tools import privacy_ghost_ssh
 
@@ -115,7 +203,10 @@ def main():
     parser.add_argument("--ssh-key", type=Path, required=True)
     parser.add_argument("--ssh-known-hosts", type=Path, required=True)
     parser.add_argument("--ssh-host-key-alias", required=True)
-    parser.add_argument("phase", choices=sorted(PHASES))
+    parser.add_argument("--assessment", type=Path)
+    parser.add_argument("--archive", type=Path)
+    parser.add_argument("--release-sha256")
+    parser.add_argument("phase", choices=sorted(PHASES | {"site-install"}))
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -123,10 +214,37 @@ def main():
         transport = privacy_ghost_ssh.Transport(
             args.ssh_target, args.ssh_key, args.ssh_known_hosts, args.ssh_host_key_alias
         )
-        result = run_phase(runner, args.transaction, args.package, args.package_sha256, args.phase, transport)
+        if args.phase == "site-install":
+            if args.assessment is None or args.archive is None or args.release_sha256 is None:
+                raise ValueError("Static installation needs an assessment, archive, and release digest")
+            result = install_site(
+                runner,
+                args.transaction,
+                args.package,
+                args.package_sha256,
+                args.assessment,
+                args.archive,
+                args.release_sha256,
+                transport,
+            )
+        else:
+            if args.assessment is not None or args.archive is not None or args.release_sha256 is not None:
+                raise ValueError("Static installation options require the site-install phase")
+            result = run_phase(
+                runner, args.transaction, args.package, args.package_sha256, args.phase, transport
+            )
         print(json.dumps(result, sort_keys=True))
         return 0
-    except (OSError, ValueError, TypeError, jobs.JobError, subprocess.SubprocessError):
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RecursionError,
+        tarfile.TarError,
+        jobs.JobError,
+        subprocess.SubprocessError,
+    ):
         print("Ghost privacy coordination is held; inspect the private transactions.", file=sys.stderr)
         return 1
 

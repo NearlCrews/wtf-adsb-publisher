@@ -2,9 +2,12 @@
 
 import hashlib
 import io
+import json
 import runpy
+import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -121,6 +124,75 @@ class GhostReceiveTests(unittest.TestCase):
             receive.run_phase("release", self.token, self.digest, self.case, self.local, io.BytesIO())
         with self.assertRaisesRegex(ValueError, "evidence"):
             receive.run_phase("begin", self.token, "bad", self.case, self.local, io.BytesIO())
+
+    def test_installs_a_synthetic_site_only_while_ghost_exchange_is_held(self):
+        from tests.test_receive_autopilot import PrivacyInstallation, privacy
+        from tests.test_receive_autopilot import receive as static
+
+        fixture = PrivacyInstallation("test_install_checks_assembled_site_and_blocks_normal_releases")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        digest, archive = fixture.archive()
+        header = json.dumps({"request": fixture.case, "release_sha256": digest}).encode() + b"\n"
+        guarded = []
+
+        @contextmanager
+        def guard(*_args):
+            guarded.append("entered")
+            try:
+                yield
+            finally:
+                guarded.append("exited")
+
+        with (
+            patch.object(receive.exchange, "held_exchange", side_effect=guard),
+            patch.object(receive, "_static_receiver", return_value=static),
+            patch.object(static, "reload_preview"),
+            patch.dict(sys.modules, {"privacy_site_retire": privacy}),
+        ):
+            result = receive.run_phase(
+                "site-install", self.token, self.digest, self.case, self.local, io.BytesIO(header + archive)
+            )
+        self.assertTrue(result["healthy"])
+        self.assertEqual(result["sha256"], digest)
+        self.assertEqual(guarded, ["entered", "exited"])
+        self.assertTrue((fixture.root / "privacy-release.hold").is_file())
+
+    def test_invalid_site_header_cannot_reach_exchange_or_receiver(self):
+        with patch.object(receive.exchange, "held_exchange") as held:
+            with self.assertRaisesRegex(ValueError, "installation"):
+                receive.run_phase(
+                    "site-install", self.token, self.digest, self.case, self.local, io.BytesIO(b"{}\n")
+                )
+        held.assert_not_called()
+
+    def test_static_receiver_must_match_the_installed_ghost_source(self):
+        root = Path(receive.__file__).resolve().parents[1]
+        static = self.root / "static"
+        static.mkdir()
+        for name, source in (
+            ("receive-autopilot.py", root / "deploy/ghost-preview/receive-autopilot.py"),
+            ("privacy_site_retire.py", root / "deploy/ghost-preview/privacy_site_retire.py"),
+            ("privacy_inventory.py", root / "tools/privacy_inventory.py"),
+        ):
+            (static / name).write_bytes(source.read_bytes())
+
+        def secure(path, *, private, directory=False):
+            self.assertFalse(private)
+            return None if directory else path.read_bytes()
+
+        with (
+            patch.object(receive, "STATIC_ROOT", static),
+            patch.object(receive.swap, "_secure_read", side_effect=secure),
+            patch.dict(sys.modules),
+            patch.object(sys, "path", list(sys.path)),
+        ):
+            sys.modules.pop("privacy_site_retire", None)
+            sys.modules.pop("privacy_inventory", None)
+            self.assertTrue(callable(receive._static_receiver().receive_privacy))
+            (static / "privacy_inventory.py").write_text("changed")
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                receive._static_receiver()
 
     def test_root_script_rejects_missing_private_dependencies(self):
         tools = self.root / "script" / "tools"

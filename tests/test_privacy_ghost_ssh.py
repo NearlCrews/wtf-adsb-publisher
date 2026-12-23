@@ -48,6 +48,22 @@ class GhostSSHTests(unittest.TestCase):
         self.assertIn(ssh.RECEIVER, commands[0])
         self.assertNotIn("synthetic package", commands[0])
 
+    def test_static_install_stream_uses_the_same_pinned_transport(self):
+        payload = self.root / "release"
+        payload.write_bytes(b"private request and archive")
+        commands = []
+
+        def fake(command, **kwargs):
+            commands.append(command)
+            script = 'import sys; data=sys.stdin.buffer.read(); print(\'{"healthy":true}\' if data == b"private request and archive" else "bad")'
+            return self.original_popen(["python3", "-c", script], **kwargs)
+
+        with patch.object(ssh.subprocess, "Popen", side_effect=fake), payload.open("rb") as stream:
+            self.assertEqual(self.transport("site-install", self.evidence, stream), {"healthy": True})
+        self.assertIn("site-install", commands[0])
+        self.assertIn("StrictHostKeyChecking=yes", commands[0])
+        self.assertNotIn("private request and archive", commands[0])
+
     def test_invalid_target_credentials_or_operation_refuse_before_execution(self):
         for target in ("-oProxyCommand=bad", "operator@bad host", "operator@-bad", "operator@a..b"):
             with self.subTest(target=target), self.assertRaises(ValueError):

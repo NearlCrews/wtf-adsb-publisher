@@ -791,6 +791,7 @@ ghost_args=(--jobs-config /private/config/jobs.json --transaction /private/trans
 .venv/bin/python tools/privacy_ghost_coordinator.py "${ghost_args[@]}" quiesce
 .venv/bin/python tools/privacy_ghost_coordinator.py "${ghost_args[@]}" prepare
 .venv/bin/python tools/privacy_ghost_coordinator.py "${ghost_args[@]}" exchange
+.venv/bin/python tools/privacy_ghost_coordinator.py "${ghost_args[@]}" verify-exchange
 ```
 
 The coordinator verifies the local hold and package before and after each
@@ -847,10 +848,11 @@ It does not validate the Ghost exchange, remove retained copies, or release a
 hold.
 
 The static receiver also has a held installation phase for a checked privacy
-release. It scans the assembled site after normal immutable-file retention and
-before the site switch, saves the previous site as the rollback, and records a
-case-specific `privacy-release.hold`. Ordinary receiver installations refuse
-to run while that hold exists. An interrupted installation can be retried with
+release. It does not copy immutable files from the previous site, because those
+files can contain the selected data. It scans the replacement before the site
+switch, saves the previous site as the rollback, and records a case-specific
+`privacy-release.hold`. Older snapshot URLs can therefore stop working.
+Ordinary receiver installations refuse to run while that hold exists. An interrupted installation can be retried with
 the same request and archive; a changed source, case, or release is refused.
 The request is a single JSON line followed immediately by the release archive
 on standard input. The request generated above already ends with a newline:
@@ -861,9 +863,22 @@ cat /private/static-case/static-request.json /private/release/release.tar.gz | s
 
 This phase does not verify that Ghost and the local replacement belong to the
 same held transaction, retire the rollback, clean backups, or release the static
-hold. A complete coordinator and release procedure are not yet available. Do
-not use this intermediate phase for a live case until those steps are in place;
-retain all holds if an installation is interrupted.
+hold. A guarded coordinator can bind the request to the held local case and
+Ghost package, verify the exchange under its locks, and install the checked
+archive through the website's root-owned Ghost receiver:
+
+```sh
+.venv/bin/python tools/privacy_ghost_coordinator.py "${ghost_args[@]}" --assessment /private/assessments/case-001/assessment.json --archive /private/release/release.tar.gz --release-sha256 RELEASE_SHA256 site-install
+```
+
+The static receiver and its two dependencies must match the root-owned Ghost
+receiver source. The candidate must keep exactly the previously published
+record IDs apart from those selected by the case. The coordinator checks the
+local hold before and after transfer, but does not establish that the archive
+was generated from the held Ghost data. It does not retire the rollback,
+clean backups, or release the static hold. A complete release procedure is not
+yet available. Do not use these intermediate phases for a live case until
+those steps are in place; retain all holds if an installation is interrupted.
 
 With the SSH alias for the static host in `STATIC_HOST`, first assess the
 current production site and its rollback copy:

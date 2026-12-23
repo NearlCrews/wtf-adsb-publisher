@@ -301,7 +301,15 @@ class PrivacyInstallation(unittest.TestCase):
         (self.root / "site/index.html").write_text(self.term)
         snapshot = self.root / "site/event-snapshot.json"
         snapshot.write_text(
-            json.dumps({"mode": "published", "events": [{"id": self.target, "synthetic": False}]})
+            json.dumps(
+                {
+                    "mode": "published",
+                    "events": [
+                        {"id": self.target, "synthetic": False},
+                        {"id": self.other, "synthetic": False},
+                    ],
+                }
+            )
         )
         digest, content = self.archive()
         result = self.install(content, digest)
@@ -324,17 +332,30 @@ class PrivacyInstallation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs"):
             self.install(content, digest)
 
-    def test_refuses_old_immutable_content_before_swapping(self):
+    def test_privacy_install_does_not_retain_old_immutable_content(self):
         media = self.root / "site/event-media"
         media.mkdir()
         (media / "old.json").write_text(self.term)
         digest, content = self.archive()
+        result = self.install(content, digest)
+        self.assertTrue(result["healthy"])
+        self.assertFalse((self.root / "site/event-media/old.json").exists())
+        self.assertEqual((self.root / "site-before-autopilot/event-media/old.json").read_text(), self.term)
+
+    def test_refuses_case_references_in_the_incoming_release(self):
+        digest, content = self.archive(body=self.term)
         old = receive.inventory(self.root / "site")
         backup = receive.inventory(self.root / "site-before-autopilot")
         with self.assertRaisesRegex(ValueError, "case references"):
             self.install(content, digest)
         self.assertEqual(receive.inventory(self.root / "site"), old)
         self.assertEqual(receive.inventory(self.root / "site-before-autopilot"), backup)
+        self.assertFalse((self.root / "privacy-release.hold").exists())
+
+    def test_refuses_dropping_or_adding_unrelated_records(self):
+        digest, content = self.archive(record=str(uuid.uuid4()))
+        with self.assertRaisesRegex(ValueError, "unrelated published records"):
+            self.install(content, digest)
         self.assertFalse((self.root / "privacy-release.hold").exists())
 
     def test_command_accepts_a_single_private_request_line_and_archive(self):

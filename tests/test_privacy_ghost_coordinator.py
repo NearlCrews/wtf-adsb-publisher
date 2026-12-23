@@ -99,6 +99,11 @@ class GhostCoordinatorTests(unittest.TestCase):
             self.run_phase("release")
         self.assertEqual(self.calls, [])
 
+    def test_verify_exchange_checks_local_hold_before_and_after_remote_verification(self):
+        result = self.run_phase("verify-exchange", lambda *_: {"held": True, "exchanged": 2})
+        self.assertEqual(result, {"held": True, "exchanged": 2})
+        self.assertEqual(self.verifications, [True, True])
+
     def test_real_package_reaches_private_receiver_with_matching_case(self):
         from tests.test_privacy_ghost_payloads import GhostPayloadTests
 

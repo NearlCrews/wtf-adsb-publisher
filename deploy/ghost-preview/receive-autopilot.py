@@ -365,7 +365,8 @@ def recover():
 
 
 def install(incoming, expected, *, privacy_check=None, privacy_case_sha256=None):
-    retain_immutable(ROOT / "site", incoming)
+    if privacy_check is None:
+        retain_immutable(ROOT / "site", incoming)
     site_digest = None
     if privacy_check is not None:
         site_digest = privacy_check(incoming)
@@ -495,8 +496,21 @@ def receive_privacy(stream, expected):
             raise ValueError("The source site changed during privacy installation")
         with tempfile.TemporaryDirectory(prefix="autopilot-", dir=ROOT) as temporary:
             site = read_release(stream, expected, Path(temporary))
-            retain_immutable(ROOT / "site", site)
             check(site)
+            previous_marker = ROOT / "site/publication.json"
+            previous_snapshot = ROOT / "site/event-snapshot.json"
+            if (
+                not previous_marker.is_file()
+                or previous_marker.stat().st_size > 4096
+                or not production_site(ROOT / "site")
+                or not previous_snapshot.is_file()
+                or previous_snapshot.stat().st_size > privacy.MAX_SNAPSHOT
+            ):
+                raise ValueError("The source site has no valid production snapshot")
+            previous = published_events(ROOT / "site")
+            replacement = published_events(site)
+            if set(replacement) != set(previous) - set(request["record_ids"]):
+                raise ValueError("The privacy release changes unrelated published records")
             if privacy._digest(inventory(ROOT / "site")) != source_digest:
                 raise ValueError("The source site changed during privacy installation")
             if not hold.exists():
