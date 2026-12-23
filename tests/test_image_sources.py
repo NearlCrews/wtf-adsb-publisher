@@ -21,13 +21,22 @@ COPIED = (
     "package-lock.json",
     "deploy/container/entrypoint.py",
     "deploy/container/build_metadata.py",
+    "deploy/ghost/privacy-entrypoint.sh",
     "deploy/ghost-preview/routes.yaml",
 )
 
 
 class ImageSourceTests(unittest.TestCase):
     def test_directory_symlinks_are_rejected_before_hashing(self):
-        for relative in (".", "src", "src/plugin", "deploy", "deploy/container", "deploy/ghost-preview"):
+        for relative in (
+            ".",
+            "src",
+            "src/plugin",
+            "deploy",
+            "deploy/container",
+            "deploy/ghost",
+            "deploy/ghost-preview",
+        ):
             with self.subTest(path=relative), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory) / "checkout"
                 outside = Path(directory) / "outside"

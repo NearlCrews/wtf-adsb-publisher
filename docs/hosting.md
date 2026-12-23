@@ -52,7 +52,16 @@ key, no root or password logins, Docker, unattended upgrades, and
 `/opt/wtf-adsb`. Then copy `deploy/ghost/` to `/opt/wtf-adsb` and
 `deploy/ghost-preview/` to `/opt/wtf-adsb/theme-preview`, fill in the secrets
 the [Compose file](../deploy/ghost/compose.yaml) names, set `DOMAIN` in `.env`,
-and start both projects. Caddy serves only the static release; requests for
+install the privacy startup guard, and start both projects:
+
+```sh
+sudo install -d -m 0755 /usr/local/lib/wtf-adsb /var/lib/wtf-adsb-privacy
+sudo install -o root -g root -m 0755 deploy/ghost/privacy-entrypoint.sh /usr/local/lib/wtf-adsb/privacy-entrypoint.sh
+```
+
+The root-owned privacy control directory must exist even when there is no
+cutover. Its `cutover.hold` blocks Ghost, MySQL, and backup recovery during an
+interrupted privacy operation. Caddy serves only the static release; requests for
 `/ghost`, `/content`, and `/members` get a 404. Ghost Admin and SSH are reached
 through Tailscale, so the server needs only ports 80 and 443 open to the
 internet. Install the backup and readership units from `deploy/ghost/` and turn

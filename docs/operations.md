@@ -723,6 +723,39 @@ derived reference, and they cannot establish erasure. Configuration, the live
 database and content, static releases, backups, and external copies remain
 unchanged. A coordinated recovery still needs to handle all of those copies.
 
+## Prepare a held Ghost cutover package
+
+After installing the matching local replacements and leaving their cutover
+holds in place, `tools/prepare_privacy_ghost_cutover.py` can assemble a private
+package for the same case. It checks the completed local transaction, the
+staging receipts, the original Ghost backup, and the held database and content.
+It rereads the package and verifies each payload before publishing the file.
+The original backup's configuration archive is excluded, but the package still
+contains sensitive original Ghost data. Use a private destination directory
+outside the input and transaction directories.
+
+```sh
+.venv/bin/python tools/prepare_privacy_ghost_cutover.py --jobs-config /private/config/jobs.json --transaction /private/transactions/privacy-cutover-TRANSACTION_ID --case /private/case/case.json --assessment /private/assessments/case-001/assessment.json --ownership /private/bundles/case-001/ghost-ownership.json --backup /private/backup/ghost.tar --held-database /private/ghost-database/case-001 --held-content /private/ghost-content/case-001 --selection /private/case/content-selection.json --destination /private/ghost-package/case-001.tar
+```
+
+The package is held preparation only: it does not replace live Ghost data,
+sanitize the public site, remove retained copies, or release the local holds.
+An interrupted process can leave a private `.privacy-ghost-package-*` file;
+remove it only after confirming that the process has stopped.
+
+`tools/privacy_ghost_baseline.py` can compare the package's original Ghost
+data with a fresh private SQL dump and the stopped Ghost content volume. Supply
+the package's independently recorded SHA-256 digest, and use the same MySQL
+dump options as `deploy/ghost/backup.sh`. This read-only check ignores the dump
+completion timestamp and rejects other database differences, content changes,
+unsupported links, and changes to its input files. Fence all writers before
+the comparison and keep them fenced afterwards: the check does not stop Ghost
+or reserve the volume for a later replacement.
+
+```sh
+.venv/bin/python tools/privacy_ghost_baseline.py --package /private/ghost-package/case-001.tar --expected-package-sha256 PACKAGE_SHA256 --live-sql /private/live-check/ghost.sql.gz --live-content /private/live-ghost-content
+```
+
 ## Retire a static rollback for a privacy case
 
 The static receiver normally keeps the previous site as a rollback copy. After

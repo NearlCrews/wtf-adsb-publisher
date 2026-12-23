@@ -25,6 +25,8 @@
 !deploy/container/
 !deploy/container/entrypoint.py
 !deploy/container/build_metadata.py
+!deploy/ghost/
+!deploy/ghost/privacy-entrypoint.sh
 !deploy/ghost-preview/
 !deploy/ghost-preview/routes.yaml
 

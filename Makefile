@@ -47,6 +47,7 @@ test-ghost: lint-theme
 
 test-ghost-db:
 	$(PYTHON) tools/check_ghost_database_staging.py
+	$(PYTHON) tools/check_ghost_privacy_fence.py
 
 package:
 	$(PYTHON) -m build --no-isolation

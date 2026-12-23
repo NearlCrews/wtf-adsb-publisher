@@ -28,10 +28,11 @@ class GhostBackupTests(unittest.TestCase):
         self.backups = self.root / "backups"
         self.content = self.root / "content"
         self.commands = self.root / "commands"
+        self.privacy_control = self.root / "privacy-control"
         self.state = self.root / "state"
         self.state.write_text("running")
         self.log = self.root / "calls"
-        for directory in (self.deployment, self.content, self.commands):
+        for directory in (self.deployment, self.content, self.commands, self.privacy_control):
             directory.mkdir()
         (self.content / "image.txt").write_text("sample content")
         for name in (".env", "compose.yaml", "Caddyfile", "wtf-adsb-backup.service", "wtf-adsb-backup.timer"):
@@ -45,11 +46,12 @@ class GhostBackupTests(unittest.TestCase):
             "cd /opt/wtf-adsb": f"cd {shlex.quote(str(self.deployment))}",
             "backup_dir=/var/backups/wtf-adsb": f"backup_dir={shlex.quote(str(self.backups))}",
             "exec 9>/run/lock/wtf-adsb-backup.lock": f"exec 9>{shlex.quote(str(self.root / 'lock'))}",
+            "local control=/var/lib/wtf-adsb-privacy": f"local control={shlex.quote(str(self.privacy_control))}",
         }
         for original, replacement in replacements.items():
             self.assertEqual(source.count(original), 1, f"Review isolation before changing {original}")
             source = source.replace(original, replacement)
-        for production_path in ("/opt/wtf-adsb", "/var/backups/", "/run/lock/"):
+        for production_path in ("/opt/wtf-adsb", "/var/backups/", "/run/lock/", "/var/lib/wtf-adsb-privacy"):
             self.assertNotIn(production_path, source)
         self.script = self.deployment / "backup.sh"
         self.script.write_text(source)
@@ -90,6 +92,8 @@ class GhostBackupTests(unittest.TestCase):
                 (root / "state").write_text("stopped")
             elif args[:2] == ["compose", "exec"]:
                 record("dump")
+                if fault == "privacy_during_dump":
+                    (root / "privacy-control/cutover.hold").write_text("held")
                 print("CREATE TABLE sample (id INT);\\nINSERT INTO sample VALUES (7);")
                 if fault == "truncated":
                     sys.exit(0)
@@ -285,6 +289,31 @@ class GhostBackupTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.state.read_text(), "stopped")
         self.assert_no_artifacts()
+
+    def test_privacy_hold_blocks_backup_and_recovery_without_touching_ghost(self):
+        self.state.write_text("stopped")
+        self.marker.write_text("")
+        hold = self.privacy_control / "cutover.hold"
+        for dangling in (False, True):
+            with self.subTest(dangling=dangling):
+                if dangling:
+                    hold.symlink_to(self.root / "missing")
+                else:
+                    hold.touch()
+                for mode in ("backup", "recover"):
+                    result = self.run_backup("", mode)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(self.calls(), [])
+                    self.assertTrue(self.marker.exists())
+                    self.assertEqual(self.state.read_text(), "stopped")
+                hold.unlink()
+
+    def test_privacy_hold_appearing_during_backup_prevents_restart(self):
+        result = self.run_backup("privacy_during_dump")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.marker.exists())
+        self.assertEqual(self.state.read_text(), "stopped")
+        self.assertNotIn("start", self.calls())
 
     def test_success_prunes_old_backups_and_preserves_recent_ones(self):
         self.backups.mkdir()

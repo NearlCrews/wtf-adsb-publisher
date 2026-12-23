@@ -123,6 +123,10 @@ class PrivacyLocalInstallTests(unittest.TestCase):
             self.assertEqual(
                 db.execute("SELECT value FROM meta WHERE key='privacy_staging'").fetchone(), ("true",)
             )
+        transaction_file = transaction / "transaction.json"
+        before_verify = transaction_file.read_bytes(), transaction_file.stat().st_ino
+        self.assertTrue(install.resume(self.runner, transaction, verify_only=True)["held"])
+        self.assertEqual((transaction_file.read_bytes(), transaction_file.stat().st_ino), before_verify)
         self.assertEqual(install.resume(self.runner, transaction)["components"], 5)
 
     def test_interruption_after_each_atomic_exchange_resumes_forward(self):
@@ -149,6 +153,8 @@ class PrivacyLocalInstallTests(unittest.TestCase):
                     (transaction,) = case.transactions.glob("privacy-cutover-*")
                     self.assertTrue((case.fixture.state / "privacy-cutover.hold").exists())
                     self.assertTrue(case.publisher.hold.with_name("privacy-cutover.hold").exists())
+                    with self.assertRaisesRegex(ValueError, "not reached its held state"):
+                        install.resume(case.runner, transaction, verify_only=True)
                     self.assertTrue(install.resume(case.runner, transaction)["held"])
                 finally:
                     case.doCleanups()

@@ -27,7 +27,27 @@ def main():
             stdout=subprocess.PIPE,
             text=True,
         )
-        image = json.loads(config.stdout)["services"][service]["image"]
+        services = json.loads(config.stdout)["services"]
+        image = services[service]["image"]
+        if compose[-1] == "deploy/ghost/compose.yaml":
+            for name in ("mysql", "ghost"):
+                item = services[name]
+                mounts = {mount["target"]: mount for mount in item.get("volumes", [])}
+                if item.get("entrypoint") != ["/bin/sh", "/run/wtf-adsb-privacy-entrypoint.sh"] or any(
+                    mounts.get(target, {}).get("type") != "bind"
+                    or mounts[target].get("source") != source
+                    or mounts[target].get("read_only") is not True
+                    for target, source in (
+                        (
+                            "/run/wtf-adsb-privacy-entrypoint.sh",
+                            "/usr/local/lib/wtf-adsb/privacy-entrypoint.sh",
+                        ),
+                        ("/run/wtf-adsb-privacy", "/var/lib/wtf-adsb-privacy"),
+                    )
+                ):
+                    raise ValueError("Ghost and MySQL require the read-only privacy startup guard")
+            if services["ghost"].get("command") != ["node", "current/index.js"]:
+                raise ValueError("Ghost startup command must be retained with the privacy guard")
         result = subprocess.run(
             [
                 "docker",

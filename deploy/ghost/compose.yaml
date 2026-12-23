@@ -14,6 +14,7 @@ services:
   mysql:
     image: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
     restart: unless-stopped
+    entrypoint: ["/bin/sh", "/run/wtf-adsb-privacy-entrypoint.sh"]
     environment:
       MYSQL_ROOT_PASSWORD_FILE: /run/secrets/mysql_root_password
       MYSQL_DATABASE: ghost
@@ -24,6 +25,18 @@ services:
       - mysql_password
     volumes:
       - mysql_data:/var/lib/mysql
+      - type: bind
+        source: /usr/local/lib/wtf-adsb/privacy-entrypoint.sh
+        target: /run/wtf-adsb-privacy-entrypoint.sh
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /var/lib/wtf-adsb-privacy
+        target: /run/wtf-adsb-privacy
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       - database
     command:
@@ -44,11 +57,25 @@ services:
   ghost:
     image: ghost:6-alpine@sha256:da2b390ea846189117828a85531ce9720ae25823e179815c1e2dbe6241945ceb
     restart: unless-stopped
+    entrypoint: ["/bin/sh", "/run/wtf-adsb-privacy-entrypoint.sh"]
+    command: ["node", "current/index.js"]
     environment:
       NODE_ENV: production
       NODE_OPTIONS: --max-old-space-size=512
     volumes:
       - ghost_content:/var/lib/ghost/content
+      - type: bind
+        source: /usr/local/lib/wtf-adsb/privacy-entrypoint.sh
+        target: /run/wtf-adsb-privacy-entrypoint.sh
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /var/lib/wtf-adsb-privacy
+        target: /run/wtf-adsb-privacy
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ./secrets/ghost.production.json
         target: /var/lib/ghost/config.production.json

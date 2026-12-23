@@ -34,7 +34,13 @@ OPERATOR_FILES = frozenset(
 
 def source_digest(root):
     """Bind this check to the source and assets actually copied into the image."""
-    for directory in (root, root / "deploy", root / "deploy/container", root / "deploy/ghost-preview"):
+    for directory in (
+        root,
+        root / "deploy",
+        root / "deploy/container",
+        root / "deploy/ghost",
+        root / "deploy/ghost-preview",
+    ):
         if directory.is_symlink():
             raise ValueError("Image sources must not contain symbolic links")
     paths = [
@@ -51,6 +57,7 @@ def source_digest(root):
             "package-lock.json",
             "deploy/container/entrypoint.py",
             "deploy/container/build_metadata.py",
+            "deploy/ghost/privacy-entrypoint.sh",
             "deploy/ghost-preview/routes.yaml",
         )
     ]

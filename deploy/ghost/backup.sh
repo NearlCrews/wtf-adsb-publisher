@@ -10,6 +10,12 @@ backup_dir=/var/backups/wtf-adsb
 install -d -m 0700 "$backup_dir"
 exec 9>/run/lock/wtf-adsb-backup.lock
 flock -n 9 || { echo 'Another Ghost backup is running.' >&2; exit 1; }
+privacy_clear() {
+    local control=/var/lib/wtf-adsb-privacy
+    [[ -d $control && ! -L $control && -r $control && -x $control ]] &&
+        [[ ! -e $control/cutover.hold && ! -L $control/cutover.hold ]]
+}
+privacy_clear || { echo 'Ghost privacy cutover is held or unavailable.' >&2; exit 1; }
 # Holding the lock, any work directory is left from a killed run; it holds a
 # plaintext dump and secrets.
 find "$backup_dir" -maxdepth 1 -type d -name '.work.*' -exec rm -rf -- {} +
@@ -18,6 +24,7 @@ work_dir=$(mktemp -d "$backup_dir/.work.XXXXXX")
 # reboot, so a later run knows to start Ghost again.
 stopped_marker=.ghost-stopped-by-backup
 start_ghost() {
+    privacy_clear || { echo 'Ghost privacy cutover prevents recovery.' >&2; return 1; }
     docker compose up -d --no-deps --wait --wait-timeout 180 ghost &&
         rm -f -- "$stopped_marker" && return
     # Unhealthy but running: Ghost was started, so a later stop is the

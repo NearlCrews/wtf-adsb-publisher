@@ -615,7 +615,7 @@ def _verify_evidence(record):
             raise StageError("A privacy cutover case or receipt changed")
 
 
-def _run_transaction(runner, transaction, record):
+def _run_transaction(runner, transaction, record, *, verify_only=False):
     hold = Path(runner.config["activation_hold"]).absolute()
     if _file_digest(hold) != record["activation_hold_sha256"]:
         raise StageError("The publisher activation hold changed")
@@ -625,7 +625,7 @@ def _run_transaction(runner, transaction, record):
     engine_marker = Path(record["engine_marker"])
     publisher_marker = hold.with_name("privacy-cutover.hold")
     for marker in (publisher_marker, engine_marker):
-        _marker(marker, record["token"], transaction, create=all_original)
+        _marker(marker, record["token"], transaction, create=all_original and not verify_only)
     if _runtime_for_record(runner, record) != record["runtime_sha256"]:
         raise StageError("The privacy cutover runtime changed")
     for item in targets:
@@ -639,6 +639,8 @@ def _run_transaction(runner, transaction, record):
             if not _exists(scratch) or _digest(scratch, kind) != item["before"]:
                 raise StageError("A privacy cutover quarantine is missing or changed")
             continue
+        if verify_only:
+            raise StageError("Privacy cutover has not installed every replacement")
         if current != item["before"]:
             raise StageError("A privacy cutover target changed")
         if _digest(source, kind) != item["after"]:
@@ -659,8 +661,9 @@ def _run_transaction(runner, transaction, record):
         _marker(engine_marker, record["token"], transaction, create=False)
         _marker(publisher_marker, record["token"], transaction, create=False)
         _exchange(live, scratch)
-    record["phase"] = "held"
-    jobs.private_json(transaction / "transaction.json", record)
+    if not verify_only:
+        record["phase"] = "held"
+        jobs.private_json(transaction / "transaction.json", record)
     return {"held": True, "components": len(targets), "transaction": str(transaction)}
 
 
@@ -862,7 +865,7 @@ def install(
         return _run_transaction(runner, transaction, record)
 
 
-def resume(runner, transaction):
+def resume(runner, transaction, *, verify_only=False):
     transaction = Path(transaction).absolute()
     stage_privacy_publisher._private_directory(transaction)
     record = stage_privacy_publisher._read_json(transaction / "transaction.json")
@@ -954,7 +957,9 @@ def resume(runner, transaction):
         _locks(stack, runner, producer)
         if _runtime_for_record(runner, record) != record["runtime_sha256"]:
             raise StageError("The privacy cutover runtime changed")
-        return _run_transaction(runner, transaction, record)
+        if verify_only and record["phase"] != "held":
+            raise StageError("Privacy cutover has not reached its held state")
+        return _run_transaction(runner, transaction, record, verify_only=verify_only)
 
 
 def main():
