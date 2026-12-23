@@ -2,6 +2,7 @@
 """Rehearse Ghost and MySQL startup fences with isolated synthetic data."""
 
 import gzip
+import hashlib
 import io
 import json
 import secrets
@@ -20,11 +21,13 @@ from tools import (
     ghost_privacy_fixture,  # noqa: E402
     privacy_ghost_baseline,  # noqa: E402
     privacy_ghost_candidate,  # noqa: E402
+    privacy_ghost_source,  # noqa: E402
     privacy_ghost_swap,  # noqa: E402
     stage_privacy_ghost_database,  # noqa: E402
     stage_privacy_publisher,  # noqa: E402
 )
 from tools import restore_ghost_backup as restore  # noqa: E402
+from wtf_adsb_publisher import wire  # noqa: E402
 
 
 def _command(arguments, *, timeout=120):
@@ -55,6 +58,44 @@ def _discard_isolated(token):
         privacy_ghost_candidate._remove_volume(privacy_ghost_candidate._name(token, suffix), token)
 
 
+def _package(path, token, case, local, source_sql, source_content, staged_sql, staged_content):
+    payloads = {
+        "source.sql.gz": source_sql,
+        "source-content.tar.gz": source_content,
+        "staged.sql.gz": staged_sql,
+        "staged-content.tar.gz": staged_content,
+    }
+    manifest = {
+        "version": 1,
+        "held": True,
+        "local_transaction_token": token,
+        "case_sha256": case,
+        "local_transaction_sha256": local,
+        **{
+            name: "b" * 64
+            for name in (
+                "ghost_backup_sha256",
+                "assessment_sha256",
+                "ghost_ownership_sha256",
+                "database_receipt_sha256",
+                "content_receipt_sha256",
+                "guard_sha256",
+            )
+        },
+        "payloads": {
+            name: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            for name, data in payloads.items()
+        },
+    }
+    with tarfile.open(path, "w:") as archive:
+        for name, data in {**payloads, "manifest.json": wire.canonical(manifest) + b"\n"}.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    path.chmod(0o600)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _compose_guard_drill(work, token):
     project = "wtfprivacy" + token
     directory = work / "compose-guard"
@@ -65,8 +106,32 @@ def _compose_guard_drill(work, token):
     guard = ROOT / "deploy/ghost/privacy-entrypoint.sh"
     label = {restore.LABEL: token}
     compose = ghost_privacy_fixture.compose(directory, guard, control, label)
+    compose["services"]["mysql"]["healthcheck"] = {
+        "test": [
+            "CMD-SHELL",
+            'MYSQL_PWD="$$(cat /run/secrets/mysql_password)" mysql --user=ghost --database=ghost --host=127.0.0.1 --execute="SELECT 1" >/dev/null',
+        ],
+        "interval": "3s",
+        "timeout": "10s",
+        "retries": 30,
+        "start_period": "15s",
+    }
+    compose["services"]["ghost"]["healthcheck"] = {
+        "test": [
+            "CMD",
+            "node",
+            "-e",
+            "fetch('http://127.0.0.1:2368/ghost/api/admin/site/').then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))",
+        ],
+        "interval": "3s",
+        "timeout": "15s",
+        "retries": 30,
+        "start_period": "90s",
+    }
+    compose["services"]["ghost"]["depends_on"] = {"mysql": {"condition": "service_healthy"}}
     path = directory / "compose.yaml"
     path.write_text(json.dumps(compose))
+    path.chmod(0o600)
     command = [
         "docker",
         "compose",
@@ -88,6 +153,12 @@ def _compose_guard_drill(work, token):
             GUARD=guard,
             CONTROL=control,
         ):
+            privacy_ghost_swap._service_guard()
+            _command([*command, "up", "--detach", "--wait", "--wait-timeout", "300"], timeout=360)
+            privacy_ghost_swap._service_guard({"mysql": "running", "ghost": "running"})
+            _command([*command, "stop", "--timeout", "60", "ghost"], timeout=180)
+            privacy_ghost_swap._service_guard({"mysql": "running", "ghost": "stopped"})
+            _command([*command, "stop", "--timeout", "60", "mysql"], timeout=180)
             privacy_ghost_swap._service_guard()
             compose["services"]["ghost"]["volumes"] = compose["services"]["ghost"]["volumes"][1:]
             path.write_text(json.dumps(compose))
@@ -177,6 +248,8 @@ def main():
                     f"type=volume,source={mysql_volume},target=/var/lib/mysql",
                     "--mount",
                     f"type=bind,source={work / 'password'},target=/run/restore-password,readonly",
+                    "--mount",
+                    f"type=bind,source={work / 'password'},target=/run/secrets/mysql_root_password,readonly",
                     restore.MYSQL,
                     "/run/wtf-adsb-privacy-entrypoint.sh",
                     "mysqld",
@@ -294,6 +367,13 @@ def main():
             original = gzip.compress(_command(dump_command))
             current = gzip.compress(_command(dump_command))
             privacy_ghost_baseline.compare_sql(io.BytesIO(original), io.BytesIO(current))
+            mysql_id = _command(["docker", "inspect", "--format", "{{.Id}}", mysql]).decode().strip()
+            live_dump = work / "live-source.sql.gz"
+            report = privacy_ghost_source.dump(mysql_id, live_dump)
+            if not report["private"] or live_dump.stat().st_mode & 0o777 != 0o600:
+                raise ValueError("Synthetic Ghost source dump is not private")
+            with live_dump.open("rb") as source:
+                privacy_ghost_baseline.compare_sql(source, io.BytesIO(original))
             _command(
                 [
                     "docker",
@@ -333,11 +413,66 @@ def main():
                 gzip.compress(stage_privacy_ghost_database.HELD_SQL_PREFIX + gzip.decompress(changed))
             )
             held_sql.chmod(0o600)
+            package = work / "candidate-package.tar"
+            case_sha, local_sha = "c" * 64, "d" * 64
+            package_sha = _package(
+                package,
+                token,
+                case_sha,
+                local_sha,
+                changed,
+                source_content,
+                held_sql.read_bytes(),
+                held_content.read_bytes(),
+            )
+            try:
+                privacy_ghost_candidate.prepare_mysql(
+                    mysql_volume,
+                    held_sql,
+                    work / "password",
+                    token,
+                    source_package=package,
+                    package_sha256=package_sha,
+                    case_sha256=case_sha,
+                    local_transaction_sha256=local_sha,
+                    record_identity=identities.__setitem__,
+                )
+            except ValueError as error:
+                if "changed since the backup" not in str(error):
+                    raise
+            else:
+                raise ValueError("Changed synthetic MySQL source was accepted")
+            if privacy_ghost_candidate._volume_exists(privacy_ghost_candidate._name(token, "mysql")):
+                raise ValueError("Rejected synthetic MySQL candidate was not cleaned up")
+            package_sha = _package(
+                package,
+                token,
+                case_sha,
+                local_sha,
+                original,
+                source_content,
+                held_sql.read_bytes(),
+                held_content.read_bytes(),
+            )
             candidate = privacy_ghost_candidate.prepare_mysql(
-                mysql_volume, held_sql, work / "password", token, record_identity=identities.__setitem__
+                mysql_volume,
+                held_sql,
+                work / "password",
+                token,
+                source_package=package,
+                package_sha256=package_sha,
+                case_sha256=case_sha,
+                local_transaction_sha256=local_sha,
+                record_identity=identities.__setitem__,
             )
             content_candidate = privacy_ghost_candidate.prepare_content(
-                held_content, token, record_identity=identities.__setitem__
+                held_content,
+                token,
+                source_package=package,
+                package_sha256=package_sha,
+                case_sha256=case_sha,
+                local_transaction_sha256=local_sha,
+                record_identity=identities.__setitem__,
             )
             if not candidate["held"]:
                 raise ValueError("Synthetic MySQL candidate is not held")

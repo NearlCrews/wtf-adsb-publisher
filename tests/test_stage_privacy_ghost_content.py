@@ -78,7 +78,9 @@ class GhostContentStagingTests(unittest.TestCase):
             member.type, member.linkname = tarfile.SYMTYPE, "/var/lib/ghost/current/content/themes/casper"
             archive.addfile(member)
         payloads = {
-            "ghost.sql.gz": gzip.compress(b"CREATE TABLE test (id INT);\n-- Dump completed on fixture\n"),
+            "ghost.sql.gz": gzip.compress(
+                b"CREATE TABLE test (id INT);\n-- Dump completed on 2026-12-22 12:34:56\n"
+            ),
             "content.tar.gz": content.getvalue(),
             "configuration.tar.gz": gzip.compress(b"private configuration"),
         }
@@ -94,7 +96,7 @@ class GhostContentStagingTests(unittest.TestCase):
         self.sql.write_bytes(
             gzip.compress(
                 stage_privacy_ghost_database.HELD_SQL_PREFIX
-                + b"CREATE TABLE test (id INT);\n-- Dump completed on fixture\n"
+                + b"CREATE TABLE test (id INT);\n-- Dump completed on 2026-12-22 12:34:56\n"
             )
         )
         self.sql.chmod(0o600)

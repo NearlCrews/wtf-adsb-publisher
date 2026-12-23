@@ -6,6 +6,9 @@ from tools import privacy_ghost_swap, restore_ghost_backup
 
 
 def compose(directory, guard, control, label):
+    environment = directory / ".env"
+    environment.write_text("SYNTHETIC_FIXTURE=1\n")
+    environment.chmod(0o600)
     secrets = directory / "secrets"
     secrets.mkdir(mode=0o700)
     for name in ("mysql_password", "mysql_root_password", "ghost.production.json"):
@@ -14,6 +17,8 @@ def compose(directory, guard, control, label):
             path.write_text(
                 json.dumps(
                     {
+                        "url": "http://127.0.0.1:2368",
+                        "server": {"host": "0.0.0.0", "port": 2368},
                         "database": {
                             "client": "mysql",
                             "connection": {
@@ -22,7 +27,7 @@ def compose(directory, guard, control, label):
                                 "password": "synthetic",
                                 "database": "ghost",
                             },
-                        }
+                        },
                     }
                 )
             )
@@ -46,7 +51,7 @@ def compose(directory, guard, control, label):
         "services": {
             "mysql": {
                 "image": restore_ghost_backup.MYSQL,
-                "network_mode": "none",
+                "networks": ["database"],
                 "entrypoint": ["/bin/sh", "/run/wtf-adsb-privacy-entrypoint.sh"],
                 "command": privacy_ghost_swap.MYSQL_COMMAND,
                 "environment": privacy_ghost_swap.SERVICE_ENV["mysql"],
@@ -60,7 +65,7 @@ def compose(directory, guard, control, label):
             },
             "ghost": {
                 "image": restore_ghost_backup.GHOST,
-                "network_mode": "none",
+                "networks": ["database"],
                 "entrypoint": ["/bin/sh", "/run/wtf-adsb-privacy-entrypoint.sh"],
                 "command": ["node", "current/index.js"],
                 "environment": privacy_ghost_swap.SERVICE_ENV["ghost"],
@@ -73,4 +78,5 @@ def compose(directory, guard, control, label):
             },
         },
         "volumes": {"mysql_data": {"labels": label}, "ghost_content": {"labels": label}},
+        "networks": {"database": {"internal": True, "labels": label}},
     }

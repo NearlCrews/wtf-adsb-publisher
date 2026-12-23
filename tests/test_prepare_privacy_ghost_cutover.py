@@ -9,6 +9,7 @@ from unittest.mock import patch
 import test_stage_privacy_ghost_content as fixtures
 
 from tools import prepare_privacy_ghost_cutover as prepare
+from tools import privacy_ghost_payloads
 from tools import stage_privacy_replacement as replacement
 from wtf_adsb_publisher import public_events
 
@@ -121,6 +122,27 @@ class GhostCutoverPackageTests(unittest.TestCase):
             stream.write(bytes([original[0] ^ 1]))
         with self.assertRaisesRegex(ValueError, "payload changed"):
             prepare.verify_package(self.destination, manifest)
+
+    def test_prepared_package_extracts_against_the_same_local_transaction(self):
+        with patch.object(prepare.install_privacy_local, "resume", return_value={"held": True}):
+            self.run_prepare()
+        parent = self.fixture.root / "extracted"
+        parent.mkdir(mode=0o700)
+        destination = parent / "held"
+        result = privacy_ghost_payloads.extract(
+            self.destination,
+            replacement._digest(self.destination),
+            replacement._digest(self.fixture.case),
+            "a" * 32,
+            replacement._digest(self.transaction / "transaction.json"),
+            destination,
+        )
+        self.assertEqual(result, {"held": True, "payloads": 2})
+        self.assertEqual((destination / "ghost.sql.gz").read_bytes(), self.fixture.sql.read_bytes())
+        self.assertEqual(
+            (destination / "content.tar.gz").read_bytes(),
+            (self.fixture.destination / "content.tar.gz").read_bytes(),
+        )
 
     def test_changed_staged_content_is_refused(self):
         path = self.fixture.destination / "content.tar.gz"

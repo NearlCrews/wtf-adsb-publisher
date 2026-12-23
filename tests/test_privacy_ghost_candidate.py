@@ -1,6 +1,7 @@
 """Candidate content validation rejects paths that could escape or collide."""
 
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -119,9 +120,24 @@ class GhostCandidateContentTests(unittest.TestCase):
             stream.write(candidate.ghost_database.HELD_SQL_PREFIX)
         password = Path(self.temp.name) / "password"
         password.write_text("synthetic")
+        package = Path(self.temp.name) / "package.tar"
+        package.write_text("synthetic")
         sql.chmod(0o600)
         password.chmod(0o600)
+        package.chmod(0o600)
+        manifest = {
+            "local_transaction_token": "b" * 32,
+            "case_sha256": "c" * 64,
+            "local_transaction_sha256": "d" * 64,
+            "payloads": {
+                "staged.sql.gz": {
+                    "size": sql.stat().st_size,
+                    "sha256": hashlib.sha256(sql.read_bytes()).hexdigest(),
+                }
+            },
+        }
         with (
+            patch.object(candidate.privacy_ghost_baseline, "inspect_package", return_value=manifest),
             patch.object(candidate, "_volume", return_value={}),
             patch.object(candidate, "_unused"),
             patch.object(candidate, "_require_container_absent"),
@@ -131,10 +147,46 @@ class GhostCandidateContentTests(unittest.TestCase):
             self.assertRaises(FileExistsError),
         ):
             candidate.prepare_mysql(
-                "synthetic-source", sql, password, "b" * 32, record_identity=lambda *_: None
+                "synthetic-source",
+                sql,
+                password,
+                "b" * 32,
+                source_package=package,
+                package_sha256="e" * 64,
+                case_sha256="c" * 64,
+                local_transaction_sha256="d" * 64,
+                record_identity=lambda *_: None,
             )
         remove_container.assert_not_called()
         remove_volume.assert_not_called()
+
+    def test_content_from_another_package_is_refused_before_docker(self):
+        self.archive(entry(".", kind="directory"), entry("./fixture"))
+        self.path.chmod(0o600)
+        package = Path(self.temp.name) / "package.tar"
+        package.write_text("synthetic")
+        package.chmod(0o600)
+        manifest = {
+            "local_transaction_token": "b" * 32,
+            "case_sha256": "c" * 64,
+            "local_transaction_sha256": "d" * 64,
+            "payloads": {"staged-content.tar.gz": {"size": self.path.stat().st_size, "sha256": "0" * 64}},
+        }
+        with (
+            patch.object(candidate.privacy_ghost_baseline, "inspect_package", return_value=manifest),
+            patch.object(candidate, "_run") as docker,
+            self.assertRaisesRegex(ValueError, "does not match its package"),
+        ):
+            candidate.prepare_content(
+                self.path,
+                "b" * 32,
+                source_package=package,
+                package_sha256="e" * 64,
+                case_sha256="c" * 64,
+                local_transaction_sha256="d" * 64,
+                record_identity=lambda *_: None,
+            )
+        docker.assert_not_called()
 
     def test_mysql_clone_checks_size_and_free_space_before_copying(self):
         root = Path(self.temp.name)

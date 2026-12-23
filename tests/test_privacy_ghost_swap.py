@@ -38,6 +38,7 @@ class GhostVolumeSwapTests(unittest.TestCase):
         self.compose = self.root / "compose"
         secrets = self.compose / "secrets"
         secrets.mkdir(parents=True, mode=0o700)
+        self.compose.chmod(0o700)
         (secrets / "mysql_password").write_text("synthetic\n")
         (secrets / "mysql_root_password").write_text("synthetic-root\n")
         (secrets / "ghost.production.json").write_text(
@@ -56,6 +57,10 @@ class GhostVolumeSwapTests(unittest.TestCase):
             )
         )
         for path in secrets.iterdir():
+            path.chmod(0o600)
+        for name in ("compose.yaml", ".env"):
+            path = self.compose / name
+            path.write_text("synthetic\n")
             path.chmod(0o600)
         self.root_password_signature = candidate._signature(secrets / "mysql_root_password")
         self.hold = self.control / "cutover.hold"
@@ -262,7 +267,17 @@ class GhostVolumeSwapTests(unittest.TestCase):
             self.prepare()
         self.assertFalse((self.transaction / "volume-swap.json").exists())
 
+    def test_changed_compose_environment_refuses_before_exchange(self):
+        self.prepare()
+        (self.compose / ".env").write_text("changed synthetic configuration\n")
+        with self.assertRaisesRegex(ValueError, "configuration changed"):
+            swap.install(self.transaction, self.token)
+        self.assertEqual(self.fixture("mysql", original=True), b"original-mysql")
+        self.assertEqual(self.fixture("content", original=True), b"original-content")
+
     def test_service_guard_rejects_running_or_unprotected_containers(self):
+        with self.assertRaisesRegex(ValueError, "service states"):
+            SERVICE_GUARD({"mysql": [], "ghost": "stopped"})
         image_id = "sha256:" + "d" * 64
         ids = {"mysql": "1" * 64, "ghost": "2" * 64}
         image_env = ["PATH=/usr/bin:/bin"]
@@ -272,8 +287,14 @@ class GhostVolumeSwapTests(unittest.TestCase):
             ("ghost", swap.restore_ghost_backup.GHOST, swap.LIVE["content"], "/var/lib/ghost/content"),
         ):
             services[ids[service]] = {
+                "Id": ids[service],
                 "Image": image_id,
-                "HostConfig": {"Privileged": False},
+                "HostConfig": {
+                    "Privileged": False,
+                    "NetworkMode": swap.PROJECT + "_database",
+                    "PortBindings": {},
+                },
+                "NetworkSettings": {"Networks": {swap.PROJECT + "_database": {}}},
                 "Config": {
                     "Image": image,
                     "Entrypoint": ["/bin/sh", "/run/wtf-adsb-privacy-entrypoint.sh"],
@@ -325,6 +346,8 @@ class GhostVolumeSwapTests(unittest.TestCase):
                 for destination, name in files.items()
             )
 
+        unexpected = {"running": False, "network": False}
+
         def command(arguments, **_kwargs):
             if arguments[1] == "compose":
                 return ids[arguments[-1]].encode()
@@ -332,10 +355,54 @@ class GhostVolumeSwapTests(unittest.TestCase):
                 return json.dumps([services[arguments[-1]]]).encode()
             if arguments[1:3] == ["image", "inspect"]:
                 return json.dumps([{"Id": image_id, "Config": {"Env": image_env}}]).encode()
+            if arguments[1:3] == ["network", "inspect"]:
+                members = {key: {} for key, value in services.items() if value["State"]["Running"]}
+                if unexpected["network"]:
+                    members["6" * 64] = {}
+                return json.dumps(
+                    [
+                        {
+                            "Name": swap.PROJECT + "_database",
+                            "Driver": "bridge",
+                            "Internal": True,
+                            "Labels": {
+                                "com.docker.compose.project": swap.PROJECT,
+                                "com.docker.compose.network": "database",
+                            },
+                            "Containers": members,
+                        }
+                    ]
+                ).encode()
+            if arguments[1] == "ps":
+                service = "mysql" if arguments[-1] == "volume=" + swap.LIVE["mysql"] else "ghost"
+                running = [ids[service]] if services[ids[service]]["State"]["Running"] else []
+                if unexpected["running"]:
+                    running.append("5" * 64)
+                return "\n".join(running).encode()
             raise AssertionError("Unexpected Docker command")
 
         with patch.object(candidate, "_run", side_effect=command):
-            SERVICE_GUARD()
+            self.assertEqual(SERVICE_GUARD(), ids)
+            for container in services.values():
+                container["State"].update(
+                    {"Running": True, "Status": "running", "Health": {"Status": "healthy"}}
+                )
+            self.assertEqual(SERVICE_GUARD({"mysql": "running", "ghost": "running"}), ids)
+            services[ids["ghost"]]["State"]["Health"]["Status"] = "unhealthy"
+            with self.assertRaisesRegex(ValueError, "running"):
+                SERVICE_GUARD({"mysql": "running", "ghost": "running"})
+            services[ids["ghost"]]["State"].update({"Running": False, "Status": "exited"})
+            self.assertEqual(SERVICE_GUARD({"mysql": "running", "ghost": "stopped"}), ids)
+            for container in services.values():
+                container["State"].update({"Running": False, "Status": "exited"})
+            unexpected["running"] = True
+            with self.assertRaisesRegex(ValueError, "unexpected running user"):
+                SERVICE_GUARD()
+            unexpected["running"] = False
+            unexpected["network"] = True
+            with self.assertRaisesRegex(ValueError, "network has unexpected access"):
+                SERVICE_GUARD()
+            unexpected["network"] = False
             ghost = services[ids["ghost"]]
             ghost["State"]["Running"] = True
             with self.assertRaisesRegex(ValueError, "running"):
@@ -371,6 +438,14 @@ class GhostVolumeSwapTests(unittest.TestCase):
             ghost["HostConfig"]["Privileged"] = False
             mysql = services[ids["mysql"]]
             mysql["Config"]["Cmd"].append("--skip-grant-tables")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                SERVICE_GUARD()
+            mysql["Config"]["Cmd"].pop()
+            mysql["HostConfig"]["PortBindings"] = {"3306/tcp": [{"HostPort": "3306"}]}
+            with self.assertRaisesRegex(ValueError, "changed"):
+                SERVICE_GUARD()
+            mysql["HostConfig"]["PortBindings"] = {}
+            mysql["NetworkSettings"]["Networks"]["unexpected"] = {}
             with self.assertRaisesRegex(ValueError, "changed"):
                 SERVICE_GUARD()
 

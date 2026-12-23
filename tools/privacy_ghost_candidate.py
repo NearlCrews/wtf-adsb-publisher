@@ -17,10 +17,10 @@ import tarfile
 import time
 from pathlib import Path, PurePosixPath
 
+from tools import privacy_ghost_baseline, website_backup
 from tools import restore_ghost_backup as restore
 from tools import stage_privacy_ghost_content as ghost_content
 from tools import stage_privacy_ghost_database as ghost_database
-from tools import website_backup
 
 LABEL = "org.wtf-adsb.privacy-candidate"
 TOKEN = re.compile(r"[0-9a-f]{32}\Z")
@@ -290,7 +290,86 @@ def _import_sql(container, source):
         raise
 
 
-def prepare_mysql(source_volume, held_sql, root_password, token, *, record_identity):
+class _DeadlineReader:
+    def __init__(self, process, deadline):
+        self.process, self.deadline = process, deadline
+
+    def read(self, size):
+        while True:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Ghost source verification timed out")
+            ready, _, _ = select.select([self.process.stdout], [], [], min(1, remaining))
+            if ready:
+                return os.read(self.process.stdout.fileno(), size)
+            if self.process.poll() is not None:
+                return b""
+
+
+def _verify_source(container, package):
+    with tarfile.open(package, "r:") as archive:
+        with gzip.GzipFile(fileobj=archive.extractfile("source.sql.gz")) as source:
+            expected = privacy_ghost_baseline.sql_digest(source)
+    process = subprocess.Popen(
+        ["docker", "exec", "-u", "0", container, "sh", "-eu", "-c", ghost_database.MYSQL_DUMP],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + ghost_database.DUMP_TIMEOUT
+    try:
+        actual = privacy_ghost_baseline.sql_digest(_DeadlineReader(process, deadline))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or process.wait(timeout=remaining) != 0:
+            raise ValueError("Ghost source verification failed")
+        if actual != expected:
+            raise ValueError("Cloned Ghost database changed since the backup")
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        raise
+    finally:
+        process.stdout.close()
+
+
+def _bound_package(source_package, package_sha256, token, case_sha256, local_transaction_sha256):
+    _label(token)
+    source_package = _private_file(source_package)
+    before = source_package.stat()
+    manifest = privacy_ghost_baseline.inspect_package(source_package, package_sha256)
+    if (
+        manifest["local_transaction_token"] != token
+        or manifest["case_sha256"] != case_sha256
+        or manifest["local_transaction_sha256"] != local_transaction_sha256
+        or not _unchanged(source_package, before)
+    ):
+        raise ValueError("Ghost candidate does not match its held case")
+    return source_package, before, manifest
+
+
+def _bound_payload(path, before, expected):
+    if before.st_size != expected["size"]:
+        raise ValueError("Ghost candidate payload does not match its package")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected["sha256"]:
+            raise ValueError("Ghost candidate payload does not match its package")
+    if not _unchanged(path, before):
+        raise ValueError("Ghost candidate payload changed")
+
+
+def prepare_mysql(
+    source_volume,
+    held_sql,
+    root_password,
+    token,
+    *,
+    source_package,
+    package_sha256,
+    case_sha256,
+    local_transaction_sha256,
+    record_identity,
+):
     """Clone stopped MySQL data, then replace only Ghost's database in isolation.
 
     The caller journals the allocation before invoking this function and must
@@ -301,6 +380,10 @@ def prepare_mysql(source_volume, held_sql, root_password, token, *, record_ident
     before_sql = held_sql.stat()
     before_password = root_password.stat()
     password_signature = [getattr(before_password, field) for field in SIGNATURE_FIELDS]
+    source_package, before_package, manifest = _bound_package(
+        source_package, package_sha256, token, case_sha256, local_transaction_sha256
+    )
+    _bound_payload(held_sql, before_sql, manifest["payloads"]["staged.sql.gz"])
     with gzip.open(held_sql, "rb") as stream:
         if stream.read(len(ghost_database.HELD_SQL_PREFIX)) != ghost_database.HELD_SQL_PREFIX:
             raise ValueError("Ghost candidate SQL is not held")
@@ -375,6 +458,9 @@ def prepare_mysql(source_volume, held_sql, root_password, token, *, record_ident
         restore._wait(
             ["docker", "exec", "-u", "0", server, "sh", "-eu", "-c", ping], "Candidate MySQL did not start"
         )
+        _verify_source(server, source_package)
+        if not _unchanged(source_package, before_package) or not _unchanged(held_sql, before_sql):
+            raise ValueError("Ghost candidate input changed during source verification")
         charset = (
             _mysql_command(
                 server,
@@ -391,7 +477,11 @@ def prepare_mysql(source_volume, held_sql, root_password, token, *, record_ident
             f"DROP DATABASE `ghost`; CREATE DATABASE `ghost` CHARACTER SET {charset[0]} COLLATE {charset[1]}",
         )
         _import_sql(server, held_sql)
-        if not _unchanged(held_sql, before_sql) or not _unchanged(root_password, before_password):
+        if (
+            not _unchanged(held_sql, before_sql)
+            or not _unchanged(root_password, before_password)
+            or not _unchanged(source_package, before_package)
+        ):
             raise ValueError("Ghost candidate input changed during preparation")
         if (
             _mysql_command(
@@ -405,7 +495,11 @@ def prepare_mysql(source_volume, held_sql, root_password, token, *, record_ident
         _unused(volume)
         if _volume_identity(volume, token) != identity:
             raise ValueError("Ghost candidate volume changed during preparation")
-        if not _unchanged(held_sql, before_sql) or not _unchanged(root_password, before_password):
+        if (
+            not _unchanged(held_sql, before_sql)
+            or not _unchanged(root_password, before_password)
+            or not _unchanged(source_package, before_package)
+        ):
             raise ValueError("Ghost candidate input changed during preparation")
         return {
             "volume": volume,
@@ -468,13 +562,26 @@ def _validate_content(path):
     return total
 
 
-def prepare_content(held_content, token, *, record_identity):
+def prepare_content(
+    held_content,
+    token,
+    *,
+    source_package,
+    package_sha256,
+    case_sha256,
+    local_transaction_sha256,
+    record_identity,
+):
     """Extract held content after the caller journals the pending allocation.
 
     The identity callback must durably record its arguments before returning.
     """
     held_content = _private_file(held_content)
     before = held_content.stat()
+    source_package, before_package, manifest = _bound_package(
+        source_package, package_sha256, token, case_sha256, local_transaction_sha256
+    )
+    _bound_payload(held_content, before, manifest["payloads"]["staged-content.tar.gz"])
     required_kib = (_validate_content(held_content) + 1023) // 1024 + MIN_FREE_KIB
     volume, copy, identity = (_name(token, suffix) for suffix in ("content", "content-copy", "identity"))
     label = _label(token)
@@ -545,11 +652,13 @@ def prepare_content(held_content, token, *, record_identity):
             ],
             timeout=1800,
         )
-        if not _unchanged(held_content, before):
-            raise ValueError("Held Ghost content changed during preparation")
+        if not _unchanged(held_content, before) or not _unchanged(source_package, before_package):
+            raise ValueError("Ghost candidate input changed during preparation")
         _unused(volume)
         if _volume_identity(volume, token) != volume_identity:
             raise ValueError("Ghost candidate volume changed during preparation")
+        if not _unchanged(held_content, before) or not _unchanged(source_package, before_package):
+            raise ValueError("Ghost candidate input changed during preparation")
         return {"volume": volume, "identity": volume_identity, "held": True}
     except BaseException:
         if checking_identity:

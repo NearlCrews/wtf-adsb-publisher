@@ -17,6 +17,8 @@ sys.path.insert(0, str(ROOT))
 
 from tools import ghost_privacy_fixture  # noqa: E402
 from tools import privacy_ghost_candidate as candidate  # noqa: E402
+from tools import privacy_ghost_exchange as coordinator  # noqa: E402
+from tools import privacy_ghost_quiesce as quiesce  # noqa: E402
 from tools import privacy_ghost_swap as swap  # noqa: E402
 from tools import privacy_ghost_volume as volume  # noqa: E402
 from tools import restore_ghost_backup as restore  # noqa: E402
@@ -27,6 +29,130 @@ def run(arguments, *, timeout=180):
     return subprocess.run(
         arguments, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout
     ).stdout
+
+
+def quiesce_drill():
+    token = uuid.uuid4().hex
+    project = "wtfprivacy" + token
+    with tempfile.TemporaryDirectory(prefix="wtf-adsb-privacy-stop-") as temporary:
+        work = Path(temporary)
+        control = work / "control"
+        control.mkdir(mode=0o755)
+        control.chmod(0o755)
+        transactions = control / "transactions"
+        transactions.mkdir(mode=0o700)
+        transaction = transactions / ("privacy-cutover-" + token)
+        transaction.mkdir(mode=0o700)
+        (transaction / "package.tar").write_bytes(b"synthetic package")
+        (transaction / "package.tar").chmod(0o600)
+        guard = work / "privacy-entrypoint.sh"
+        guard.write_bytes((ROOT / "deploy/ghost/privacy-entrypoint.sh").read_bytes())
+        guard.chmod(0o755)
+        guard_sha = hashlib.sha256(guard.read_bytes()).hexdigest()
+        package_sha, case_sha, local_sha = "a" * 64, "b" * 64, "c" * 64
+        manifest = {
+            "local_transaction_token": token,
+            "case_sha256": case_sha,
+            "local_transaction_sha256": local_sha,
+            "guard_sha256": guard_sha,
+        }
+        compose = ghost_privacy_fixture.compose(work, guard, control, {restore.LABEL: token})
+        # Ghost runs as UID 1000 and must be able to read its private bind mount.
+        os.chown(work / "secrets/ghost.production.json", 1000, 1000)
+        compose["services"]["mysql"]["healthcheck"] = {
+            "test": [
+                "CMD-SHELL",
+                'MYSQL_PWD="$$(cat /run/secrets/mysql_password)" mysql --user=ghost --database=ghost --host=127.0.0.1 --execute="SELECT 1" >/dev/null',
+            ],
+            "interval": "3s",
+            "timeout": "10s",
+            "retries": 30,
+            "start_period": "15s",
+        }
+        compose["services"]["ghost"]["healthcheck"] = {
+            "test": [
+                "CMD",
+                "node",
+                "-e",
+                "fetch('http://127.0.0.1:2368/ghost/api/admin/site/').then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))",
+            ],
+            "interval": "3s",
+            "timeout": "15s",
+            "retries": 30,
+            "start_period": "90s",
+        }
+        compose["services"]["ghost"]["depends_on"] = {"mysql": {"condition": "service_healthy"}}
+        path = work / "compose.yaml"
+        path.write_text(json.dumps(compose))
+        path.chmod(0o600)
+        command = [
+            "docker",
+            "compose",
+            "--project-name",
+            project,
+            "--project-directory",
+            str(work),
+            "--file",
+            str(path),
+        ]
+        patches = {
+            "CONTROL": control,
+            "TRANSACTIONS": transactions,
+            "BACKUP_LOCK": work / "backup.lock",
+            "GUARD": guard,
+            "COMPOSE_DIRECTORY": work,
+            "PROJECT": project,
+            "LIVE": {"mysql": project + "_mysql_data", "content": project + "_ghost_content"},
+        }
+        try:
+            run(
+                [*command, "up", "--detach", "--wait", "--wait-timeout", "300", "--pull", "never"],
+                timeout=360,
+            )
+            with (
+                patch.multiple(swap, **patches),
+                patch.object(quiesce.baseline, "inspect_package", return_value=manifest),
+                patch.object(quiesce.baseline, "compare_package"),
+                patch.object(quiesce.payloads, "verify"),
+                patch.object(
+                    quiesce.payloads,
+                    "extract",
+                    side_effect=lambda *_: (transaction / "payloads").mkdir(mode=0o700),
+                ),
+            ):
+                quiesce.begin(transaction, token, package_sha, case_sha, local_sha)
+                saved_run = candidate._run
+                interrupted = set()
+
+                def interrupt_stop(arguments, **kwargs):
+                    result = saved_run(arguments, **kwargs)
+                    if arguments[:2] == ["docker", "stop"] and arguments[-1] not in interrupted:
+                        interrupted.add(arguments[-1])
+                        raise RuntimeError("simulated stop interruption")
+                    return result
+
+                with patch.object(candidate, "_run", side_effect=interrupt_stop):
+                    for _ in range(2):
+                        try:
+                            quiesce.quiesce(transaction, token, package_sha, case_sha, local_sha)
+                        except RuntimeError as error:
+                            if str(error) != "simulated stop interruption":
+                                raise
+                        else:
+                            raise ValueError("Synthetic stop interruption was not observed")
+                    result = quiesce.quiesce(transaction, token, package_sha, case_sha, local_sha)
+                if result != {"held": True, "stopped": True} or len(interrupted) != 2:
+                    raise ValueError("Synthetic Ghost stop recovery failed")
+                if not (control / "cutover.hold").is_file() or not (transaction / "source.sql.gz").is_file():
+                    raise ValueError("Synthetic Ghost hold or source dump is missing")
+        finally:
+            subprocess.run(
+                [*command, "down", "--volumes", "--remove-orphans"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=180,
+                check=False,
+            )
 
 
 def main():
@@ -61,6 +187,7 @@ def main():
         )
         compose = ghost_privacy_fixture.compose(work, guard, control, label)
         (work / "compose.yaml").write_text(json.dumps(compose))
+        (work / "compose.yaml").chmod(0o600)
         command = [
             "docker",
             "compose",
@@ -138,7 +265,18 @@ def main():
                 swap.prepare(
                     transaction, token, package_sha, case_sha, guard_sha, identities, root_password_signature
                 )
-                records = json.loads((transaction / "volume-swap.json").read_text())["components"]
+                plan = json.loads((transaction / "volume-swap.json").read_text())
+                records = plan["components"]
+                source = {
+                    "configuration": plan["configuration"],
+                    "volumes": {kind: item["original_identity"] for kind, item in records.items()},
+                }
+                candidates = {
+                    "phase": "ready",
+                    "root_password_signature": root_password_signature,
+                    "identities": identities,
+                    "digests": {kind: item["candidate_sha256"] for kind, item in records.items()},
+                }
                 exchange = swap.install_privacy_local._exchange
                 calls = 0
 
@@ -149,18 +287,26 @@ def main():
                     if calls == 1:
                         raise RuntimeError("simulated interruption")
 
-                with patch.object(
-                    swap.install_privacy_local, "_exchange", side_effect=interrupt_after_exchange
+                with (
+                    patch.object(
+                        coordinator,
+                        "_evidence",
+                        return_value=({"guard_sha256": guard_sha}, source, candidates),
+                    ),
+                    patch.object(coordinator.quiesce, "_docker_guard"),
                 ):
-                    try:
-                        swap.install(transaction, token)
-                    except RuntimeError as error:
-                        if str(error) != "simulated interruption":
-                            raise
-                    else:
-                        raise ValueError("Synthetic interruption was not observed")
-                run(["docker", "rm", "--force", candidate._name(token, "anchor")], timeout=60)
-                swap.install(transaction, token)
+                    with patch.object(
+                        swap.install_privacy_local, "_exchange", side_effect=interrupt_after_exchange
+                    ):
+                        try:
+                            coordinator.exchange(transaction, token, package_sha, case_sha, "d" * 64)
+                        except RuntimeError as error:
+                            if str(error) != "simulated interruption":
+                                raise
+                        else:
+                            raise ValueError("Synthetic interruption was not observed")
+                    run(["docker", "rm", "--force", candidate._name(token, "anchor")], timeout=60)
+                    coordinator.exchange(transaction, token, package_sha, case_sha, "d" * 64)
                 if not (control / "cutover.hold").is_file():
                     raise ValueError("Synthetic hold was lost")
                 for kind in ("mysql", "content"):
@@ -241,7 +387,8 @@ def main():
             )
         ):
             raise ValueError("Synthetic Ghost swap resources remain")
-    print("Isolated Docker Ghost volume swap and interrupted recovery passed.")
+    quiesce_drill()
+    print("Isolated Docker Ghost stop, volume swap, and interrupted recovery passed.")
 
 
 if __name__ == "__main__":

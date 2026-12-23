@@ -159,21 +159,17 @@ def compare_content(source_gzip, live_root):
         raise ValueError("Ghost content changed since the backup")
 
 
-def compare_package(package, expected_sha256, live_sql, live_content):
-    """Compare a verified package with a stopped, fenced Ghost source."""
-    package, live_sql, live_content = (Path(value).absolute() for value in (package, live_sql, live_content))
-    if any(".." in path.parts for path in (package, live_sql, live_content)):
-        raise ValueError("Ghost comparison paths must not contain parent traversal")
-    for path in (package, live_sql):
-        stage_privacy_producer._private_file(path)
-    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+def inspect_package(package, expected_sha256):
+    """Verify a private package and return its case-bound manifest."""
+    package = Path(package).absolute()
+    if ".." in package.parts:
+        raise ValueError("Ghost package path must not contain parent traversal")
+    stage_privacy_producer._private_file(package)
+    if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise ValueError("Expected package digest is invalid")
-    before = {path: stage_privacy_ledger._signature(path) for path in (package, live_sql)}
-    if (
-        before[package][:2] == before[live_sql][:2]
-        or package.stat().st_size > prepare_privacy_ghost_cutover.MAX_PACKAGE + 1024**2
-    ):
-        raise ValueError("Ghost comparison inputs are invalid")
+    before = stage_privacy_ledger._signature(package)
+    if package.stat().st_size > prepare_privacy_ghost_cutover.MAX_PACKAGE + 1024**2:
+        raise ValueError("Ghost cutover package exceeds its limit")
     if stage_privacy_replacement._digest(package) != expected_sha256:
         raise ValueError("Ghost cutover package digest differs")
     with tarfile.open(package, "r:") as archive:
@@ -219,6 +215,23 @@ def compare_package(package, expected_sha256, live_sql, live_content):
         ):
             raise ValueError("Ghost cutover package payloads are invalid")
         prepare_privacy_ghost_cutover.verify_package(package, manifest)
+    if stage_privacy_ledger._signature(package) != before:
+        raise ValueError("Ghost cutover package changed during inspection")
+    return manifest
+
+
+def compare_package(package, expected_sha256, live_sql, live_content):
+    """Compare a verified package with a stopped, fenced Ghost source."""
+    package, live_sql, live_content = (Path(value).absolute() for value in (package, live_sql, live_content))
+    if any(".." in path.parts for path in (package, live_sql, live_content)):
+        raise ValueError("Ghost comparison paths must not contain parent traversal")
+    for path in (package, live_sql):
+        stage_privacy_producer._private_file(path)
+    before = {path: stage_privacy_ledger._signature(path) for path in (package, live_sql)}
+    if before[package][:2] == before[live_sql][:2]:
+        raise ValueError("Ghost comparison inputs are invalid")
+    inspect_package(package, expected_sha256)
+    with tarfile.open(package, "r:") as archive:
         with archive.extractfile("source.sql.gz") as source, live_sql.open("rb") as live:
             compare_sql(source, live)
         with archive.extractfile("source-content.tar.gz") as source:

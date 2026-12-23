@@ -45,7 +45,13 @@ SERVICE_ENV = {
     },
     "ghost": {"NODE_ENV": "production", "NODE_OPTIONS": "--max-old-space-size=512"},
 }
-CONFIGURATION_FILES = ("ghost.production.json", "mysql_password", "mysql_root_password")
+CONFIGURATION_FILES = {
+    "ghost.production.json": "secrets/ghost.production.json",
+    "mysql_password": "secrets/mysql_password",
+    "mysql_root_password": "secrets/mysql_root_password",
+    "compose.yaml": "compose.yaml",
+    ".env": ".env",
+}
 
 
 def _require_root():
@@ -309,14 +315,24 @@ def _ghost_connection():
 
 def _configuration():
     result = {}
-    for name in CONFIGURATION_FILES:
-        path = privacy_ghost_candidate._private_file(COMPOSE_DIRECTORY / "secrets" / name, secret=True)
+    for name, relative in CONFIGURATION_FILES.items():
+        path = privacy_ghost_candidate._private_file(COMPOSE_DIRECTORY / relative, secret=True)
         result[name] = privacy_ghost_candidate._signature(path)
     return result
 
 
-def _service_guard():
-    """Require stopped, pinned services that will honor the persistent hold."""
+def _service_guard(states=None):
+    """Check pinned services, their requested states, and persistent hold guards."""
+    if states is None:
+        states = {"mysql": "stopped", "ghost": "stopped"}
+    if (
+        not isinstance(states, dict)
+        or set(states) != {"mysql", "ghost"}
+        or any(value not in ("running", "stopped") for value in states.values())
+    ):
+        raise ValueError("Invalid Ghost cutover service states")
+    result = {}
+    network_name = PROJECT + "_database"
     for service, image, volume_name, target in (
         ("mysql", restore_ghost_backup.MYSQL, LIVE["mysql"], "/var/lib/mysql"),
         ("ghost", restore_ghost_backup.GHOST, LIVE["content"], "/var/lib/ghost/content"),
@@ -356,6 +372,7 @@ def _service_guard():
         container = inspected[0]
         config, state = container.get("Config") or {}, container.get("State") or {}
         host = container.get("HostConfig") or {}
+        networks = (container.get("NetworkSettings") or {}).get("Networks")
         labels = config.get("Labels") or {}
         if (
             container.get("Image") != image_id
@@ -369,11 +386,25 @@ def _service_guard():
                 for key in ("User", "WorkingDir", "StopSignal")
             )
             or host.get("Privileged") is not False
-            or state.get("Running") is not False
+            or host.get("NetworkMode") != network_name
+            or not isinstance(networks, dict)
+            or network_name not in networks
+            or (service == "mysql" and (set(networks) != {network_name} or bool(host.get("PortBindings"))))
             or state.get("Paused") is not False
             or state.get("Restarting") is not False
             or state.get("Dead") is not False
-            or state.get("Status") not in {"created", "exited"}
+            or (
+                states[service] == "stopped"
+                and (state.get("Running") is not False or state.get("Status") not in {"created", "exited"})
+            )
+            or (
+                states[service] == "running"
+                and (
+                    state.get("Running") is not True
+                    or state.get("Status") != "running"
+                    or (state.get("Health") or {}).get("Status") != "healthy"
+                )
+            )
             or (service == "ghost" and config.get("Cmd") != ["node", "current/index.js"])
             or (service == "mysql" and config.get("Cmd") != MYSQL_COMMAND)
         ):
@@ -423,7 +454,44 @@ def _service_guard():
             )
         ):
             raise ValueError("Ghost cutover service mounts differ from its guarded configuration")
+        container_id = container.get("Id")
+        if (
+            not isinstance(container_id, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", container_id)
+            or not container_id.startswith(ids[0])
+        ):
+            raise ValueError("Ghost cutover service identity changed")
+        running = set(
+            privacy_ghost_candidate._run(
+                ["docker", "ps", "--quiet", "--no-trunc", "--filter", "volume=" + volume_name]
+            )
+            .decode("ascii")
+            .split()
+        )
+        if running != ({container_id} if states[service] == "running" else set()):
+            raise ValueError("Ghost live volume has an unexpected running user")
+        result[service] = container_id
+    inspected_networks = json.loads(
+        privacy_ghost_candidate._run(["docker", "network", "inspect", network_name])
+    )
+    if len(inspected_networks) != 1:
+        raise ValueError("Ghost database network identity is invalid")
+    network = inspected_networks[0]
+    network_labels = network.get("Labels") or {}
+    members = network.get("Containers") or {}
+    expected_members = {result[service] for service in ("mysql", "ghost") if states[service] == "running"}
+    if (
+        network.get("Name") != network_name
+        or network.get("Driver") != "bridge"
+        or network.get("Internal") is not True
+        or network_labels.get("com.docker.compose.project") != PROJECT
+        or network_labels.get("com.docker.compose.network") != "database"
+        or not isinstance(members, dict)
+        or set(members) != expected_members
+    ):
+        raise ValueError("Ghost database network has unexpected access")
     _ghost_connection()
+    return result
 
 
 def _new_record(token, package_sha256, case_sha256, guard_sha256, paths, identities, configuration):
