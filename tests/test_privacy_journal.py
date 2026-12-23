@@ -7,6 +7,7 @@ import sqlite3
 import unittest
 import uuid
 from contextlib import closing
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_ingest import FeedFixture
@@ -39,10 +40,15 @@ class PrivacyJournalTests(FeedFixture, unittest.TestCase):
         self.output_dir = self.root / "output"
         self.output_dir.mkdir(mode=0o700)
         self.output = self.output_dir / "held"
-        self.target = str(uuid.uuid4())
-        self.other = str(uuid.uuid4())
-        self.target_group, self.other_group = str(uuid.uuid4()), str(uuid.uuid4())
-        self.target_finding, self.other_finding = str(uuid.uuid4()), str(uuid.uuid4())
+        identifiers = [str(uuid.UUID(int=value, version=4)) for value in range(0x101, 0x107)]
+        (
+            self.target,
+            self.other,
+            self.target_group,
+            self.other_group,
+            self.target_finding,
+            self.other_finding,
+        ) = identifiers
         changes = []
         for sequence, (event_id, group, finding, address) in enumerate(
             (
@@ -156,7 +162,12 @@ class PrivacyJournalTests(FeedFixture, unittest.TestCase):
                 )
         for path in (self.source, self.journal, self.identity):
             path.chmod(0o600)
-        producer_stage.stage(self.source, self.staged_producer, [self.target], [MARKER])
+        self.stage_producer()
+
+    def stage_producer(self):
+        replacement_generation = uuid.UUID("10000000-0000-4000-8000-000000000999")
+        with patch.object(producer_stage, "uuid", SimpleNamespace(uuid4=lambda: replacement_generation)):
+            return producer_stage.stage(self.source, self.staged_producer, [self.target], [MARKER])
 
     def stage(self):
         return journal_stage.stage(
@@ -171,6 +182,19 @@ class PrivacyJournalTests(FeedFixture, unittest.TestCase):
             PIPELINE,
             DETECTOR,
         )
+
+    def test_receipt_digest_containing_an_address_still_fails_closed(self):
+        original = stage_privacy_replacement._digest
+
+        def digest(path):
+            if path.name == "journal.sqlite3" and path.parent.name == "held":
+                return ADDRESS + "0" * 58
+            return original(path)
+
+        with patch.object(stage_privacy_replacement, "_digest", side_effect=digest):
+            with self.assertRaisesRegex(ValueError, "staged artifact contains"):
+                self.stage()
+        self.assertFalse(self.output.exists())
 
     def test_stages_held_copies_and_preserves_unrelated_records_and_budgets(self):
         before = {path: path.read_bytes() for path in (self.source, self.journal, self.identity)}

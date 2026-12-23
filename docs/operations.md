@@ -429,6 +429,37 @@ coordinated handling and independent verification.
 Exclusions on built-in inputs do not cover third-party inputs or receiver-side
 copies.
 
+## Stage aircraft exclusions for a privacy case
+
+`tools/stage_privacy_exclusions.py` prepares a private policy and engine
+configuration for the same case and whole-address scope. Stop the engine and
+remove SQLite sidecars before running it. The supported configuration has one
+built-in receiver-service pipeline, with its policy under `/config` if one is
+already configured. Its source files, the case, the scope, and their parent
+directories must be private and owned by the operator. Use a new private
+destination outside the input directories:
+
+```sh
+.venv/bin/python tools/stage_privacy_exclusions.py --producer /private/engine-state/engine.sqlite3 --config /private/engine-config/receiver.toml --case /private/case/case.json --scope /private/case/scope.json --destination /private/exclusion-staging
+```
+
+The tool verifies that every case event exists and that the configured input
+and existing policy match the producer's saved binding. It stages the union of
+the existing exclusions and scoped addresses, with a candidate configuration
+and a receipt containing the old and new binding digests. The staged policy is
+named `aircraft-exclusions.json`; the receipt records its intended path inside
+the engine container. Existing exclusions are never removed. The generated
+TOML preserves configuration values but not comments. The digests detect
+changes but do not authenticate their source. The files and receipt are
+sensitive; the policy retains the excluded addresses, and the configuration
+can contain private connection details.
+
+This only prepares a candidate. It does not change the live policy,
+configuration, checkpoint, or binding. The coordinated binding transition and
+hold release are not yet available. Do not install the files or start the
+engine using them; doing so would reject the saved input binding. A crash can
+leave a private `.privacy-exclusions-*` directory beside the destination.
+
 ## Stage a publisher ledger for privacy removal
 
 `tools/stage_privacy_ledger.py` prepares a separately held ledger for the same

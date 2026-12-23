@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import test_privacy_ledger as ledger_tests
 
-from tools import stage_privacy_inbox, stage_privacy_producer
+from tools import stage_privacy_inbox
 from tools import stage_privacy_publisher as staging
 from wtf_adsb_publisher import budget_store, cli, ingest, public_events, wire
 
@@ -40,7 +40,7 @@ class PublisherPrivacyTests(unittest.TestCase):
                 (target["evidence_digest"], json.dumps(target["observation"]), f.target),
             )
         f.staged_producer.unlink()
-        stage_privacy_producer.stage(f.source, f.staged_producer, [f.target], [MARKER])
+        f.stage_producer()
         lf.stage()
         with closing(sqlite3.connect(f.source)) as db:
             rows = db.execute("SELECT sequence,change FROM changes ORDER BY sequence").fetchall()
