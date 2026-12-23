@@ -827,6 +827,25 @@ before preparing its stages. The scanner checks supported literal and encoded
 forms, and fails if it encounters content it cannot inspect. Keep the request
 and assessment private.
 
+Before deploying a prepared production release, its exact archive can be
+checked against this request while the publisher hold is in place:
+
+```sh
+.venv/bin/python tools/verify_privacy_static_release.py --request /private/static-case/static-request.json --hold /private/control/activation.hold --archive /private/release/release.tar.gz --release-sha256 RELEASE_SHA256
+```
+
+The command checks that the named hold file exists; the operator must verify
+that it is the configured publisher hold and that jobs are drained. It verifies
+the archive digest and receiver manifest, checks the
+production snapshot, and scans the extracted site for the request's terms,
+record IDs, and identifiers. It returns the request, archive, and site digests
+without installing anything. An interrupted run can leave a private
+`.privacy-release-*` directory beside the archive. The check only establishes
+that this archive passed the supported scans; the receiver may retain files
+from an older release, so assess the actual installed site as described below.
+It does not validate the Ghost exchange, remove retained copies, or release a
+hold.
+
 With the SSH alias for the static host in `STATIC_HOST`, first assess the
 current production site and its rollback copy:
 
