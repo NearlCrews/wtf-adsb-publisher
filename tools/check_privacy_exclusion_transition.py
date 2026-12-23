@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 import test_install_privacy_local as fixtures  # noqa: E402
+import test_stage_privacy_exclusion_transition as stage_fixtures  # noqa: E402
 from test_install_privacy_exclusion_transition import ExclusionInstallTests  # noqa: E402
 
 from tools import install_privacy_exclusion_transition as binding  # noqa: E402
@@ -99,6 +100,7 @@ def run(engine_image, publisher_image):
             containers=lambda: [],
         )
         local._runtime_preflight.side_effect = fixtures.RUNTIME_PREFLIGHT
+        binding.transition._engine_config.side_effect = stage_fixtures.REAL_ENGINE_CONFIG
         jobs.private_json(record_path, record)
         created = True
         subprocess.run(
