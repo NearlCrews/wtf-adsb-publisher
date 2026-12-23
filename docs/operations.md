@@ -454,11 +454,39 @@ changes but do not authenticate their source. The files and receipt are
 sensitive; the policy retains the excluded addresses, and the configuration
 can contain private connection details.
 
+Before using the candidate in another held stage, verify it against the same
+stopped producer and private inputs:
+
+```sh
+.venv/bin/python tools/stage_privacy_exclusions.py --producer /private/engine-state/engine.sqlite3 --config /private/engine-config/receiver.toml --case /private/case/case.json --scope /private/case/scope.json --verify-bundle /private/exclusion-staging
+```
+
+Verification regenerates the candidate and compares every file, source digest,
+and saved input binding. It does not install anything. An interruption can
+leave a private `.privacy-exclusion-check-*` directory beside the bundle.
+
 This only prepares a candidate. It does not change the live policy,
 configuration, checkpoint, or binding. The coordinated binding transition and
 hold release are not yet available. Do not install the files or start the
 engine using them; doing so would reject the saved input binding. A crash can
 leave a private `.privacy-exclusions-*` directory beside the destination.
+
+After the local privacy cutover has reached its held state, a separate producer
+candidate can be prepared using that transaction and the verified exclusion
+bundle:
+
+```sh
+.venv/bin/python tools/stage_privacy_exclusion_transition.py --jobs-config /private/config/jobs.json --transaction /private/transactions/privacy-cutover-TRANSACTION_ID --bundle /private/exclusion-staging --destination /private/transition-staging
+```
+
+The command rechecks the local holds, the original quarantined producer, the
+installed held producer, the mounted engine configuration, and the case-bound
+policy. It copies the held producer, updates only its input binding, and keeps
+the `privacy_staging` marker in the new copy. The output and its receipt are
+private. The installed state and policy remain unchanged. An interruption can
+leave a private `.privacy-transition-*` directory beside the destination.
+The candidate cannot be activated until the remaining copies, policy, and hold
+release are coordinated.
 
 ## Stage a publisher ledger for privacy removal
 

@@ -28,6 +28,7 @@ from tools import (  # noqa: E402
     stage_privacy_journal,
     stage_privacy_ledger,
     stage_privacy_producer,
+    stage_privacy_publisher,
     stage_privacy_replacement,
 )
 from wtf_adsb_publisher import wire  # noqa: E402
@@ -285,18 +286,84 @@ def stage(producer, config_path, case, scope, destination):
     return {"held": True, "addresses": len(combined), "added": len(combined - existing)}
 
 
+def verify(producer, config_path, case, scope, bundle):
+    """Regenerate a private candidate and verify every byte against its held inputs."""
+    producer, config_path, case, scope, bundle = (
+        Path(path).absolute() for path in (producer, config_path, case, scope, bundle)
+    )
+    stage_privacy_publisher._private_directory(bundle)
+    names = {"receiver.toml", "aircraft-exclusions.json", "receipt.json"}
+    if {item.name for item in bundle.iterdir()} != names:
+        raise StageError("Invalid held exclusion bundle inventory")
+    paths = [bundle / name for name in sorted(names)]
+    sources = (producer, config_path, case, scope)
+    for path in (*paths, *sources):
+        stage_privacy_producer._private_file(path)
+    before = {path: stage_privacy_ledger._signature(path) for path in (*paths, *sources)}
+    if len(before) != len(paths) + len(sources) or len({value[:2] for value in before.values()}) != len(
+        before
+    ):
+        raise StageError("Privacy exclusion inputs must be distinct")
+    with tempfile.TemporaryDirectory(prefix=".privacy-exclusion-check-", dir=bundle.parent) as temporary:
+        expected = Path(temporary) / "expected"
+        stage(producer, config_path, case, scope, expected)
+        for name in names:
+            if stage_privacy_replacement._digest(bundle / name) != stage_privacy_replacement._digest(
+                expected / name
+            ):
+                raise StageError("Held exclusion bundle differs from its inputs")
+        receipt = stage_privacy_publisher._read_json(expected / "receipt.json", MAX_CONFIG)
+        for path, key in (
+            (producer, "source_producer_sha256"),
+            (config_path, "source_config_sha256"),
+            (case, "case_sha256"),
+            (scope, "scope_sha256"),
+        ):
+            if stage_privacy_replacement._digest(path) != receipt[key]:
+                raise StageError("A privacy exclusion source changed during verification")
+        old_policy = _policy_path(receipt["policy_path"], config_path.parent)
+        if receipt["source_policy_sha256"] is None:
+            if old_policy.exists() or old_policy.is_symlink():
+                raise StageError("An unconfigured exclusion policy file appeared")
+        else:
+            stage_privacy_producer._private_file(old_policy)
+            policy_signature = stage_privacy_ledger._signature(old_policy)
+            if old_policy in before or policy_signature[:2] in {value[:2] for value in before.values()}:
+                raise StageError("Privacy exclusion inputs must be distinct")
+            before[old_policy] = policy_signature
+            if hashlib.sha256(_read(old_policy, MAX_POLICY)).hexdigest() != receipt["source_policy_sha256"]:
+                raise StageError("The source exclusion policy changed during verification")
+        stage_privacy_publisher._private_directory(bundle)
+        if {item.name for item in bundle.iterdir()} != names:
+            raise StageError("Held exclusion bundle inventory changed during verification")
+        for path in before:
+            stage_privacy_producer._private_file(path)
+        if any(stage_privacy_ledger._signature(path) != signature for path, signature in before.items()):
+            raise StageError("A privacy exclusion input changed during verification")
+    return receipt
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("producer", "config", "case", "scope", "destination"):
+    for name in ("producer", "config", "case", "scope"):
         parser.add_argument("--" + name, required=True, type=Path)
+    operation = parser.add_mutually_exclusive_group(required=True)
+    operation.add_argument("--destination", type=Path)
+    operation.add_argument("--verify-bundle", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        print(
-            json.dumps(
-                stage(args.producer, args.config, args.case, args.scope, args.destination), sort_keys=True
-            )
-        )
+        if args.verify_bundle:
+            receipt = verify(args.producer, args.config, args.case, args.scope, args.verify_bundle)
+            result = {
+                "held": True,
+                "addresses": receipt["addresses"],
+                "added": receipt["added"],
+                "binding_changes": receipt["old_binding_sha256"] != receipt["new_binding_sha256"],
+            }
+        else:
+            result = stage(args.producer, args.config, args.case, args.scope, args.destination)
+        print(json.dumps(result, sort_keys=True))
     except StageError as error:
         print(f"Privacy exclusion staging stopped: {error}.", file=sys.stderr)
         return 1

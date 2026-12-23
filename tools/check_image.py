@@ -123,11 +123,13 @@ import importlib.metadata, importlib.util, json, os, platform, pwd, subprocess, 
 from pathlib import Path
 sys.path.insert(0, '/app/tools')
 from check_image import OPERATOR_FILES, source_digest
-from tools import privacy_ghost_coordinator, privacy_release_provenance, privacy_site_coordinator, stage_privacy_exclusions, verify_privacy_static_release
+from tools import privacy_ghost_coordinator, privacy_release_provenance, privacy_site_coordinator, stage_privacy_exclusion_transition, stage_privacy_exclusions, verify_privacy_static_release
 from wtf_adsb_publisher import reference
 assert callable(privacy_ghost_coordinator.install_site)
 assert callable(privacy_site_coordinator.retire)
 assert callable(stage_privacy_exclusions.stage)
+assert callable(stage_privacy_exclusion_transition.stage)
+assert callable(stage_privacy_exclusions.verify)
 assert callable(privacy_release_provenance.verify_held_release)
 assert callable(verify_privacy_static_release.receiver.receive_privacy)
 assert {reference.FILES[name][0] for name in reference.OPERATOR_SUPPLIED} == OPERATOR_FILES

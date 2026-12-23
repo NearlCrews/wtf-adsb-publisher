@@ -4,6 +4,7 @@ import copy
 import fcntl
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -122,6 +123,112 @@ class ExclusionStagingTests(unittest.TestCase):
         self.assertEqual(self.destination.stat().st_mode & 0o777, 0o700)
         for path in self.destination.iterdir():
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_verifies_the_complete_held_bundle_against_current_inputs(self):
+        self.stage()
+        saved = {path.name: path.read_bytes() for path in self.destination.iterdir()}
+        receipt = exclusions.verify(self.fixture.source, self.config, self.case, self.scope, self.destination)
+        self.assertTrue(receipt["held"])
+        self.assertEqual(saved, {path.name: path.read_bytes() for path in self.destination.iterdir()})
+        self.assertFalse(list(self.output_parent.glob(".privacy-exclusion-check-*")))
+
+    def test_verification_rejects_a_changed_candidate_or_case_scope(self):
+        self.stage()
+        policy = self.destination / "aircraft-exclusions.json"
+        original = policy.read_bytes()
+        policy.write_bytes(b'{"addresses":["fedcba"]}\n')
+        with self.assertRaisesRegex(ValueError, "bundle differs"):
+            exclusions.verify(self.fixture.source, self.config, self.case, self.scope, self.destination)
+        policy.write_bytes(original)
+        public_events.write_json_atomic(
+            self.scope,
+            {"scope": "all_history_for_addresses", "addresses": [fixtures.OTHER]},
+            private=True,
+        )
+        with self.assertRaisesRegex(ValueError, "bundle differs"):
+            exclusions.verify(self.fixture.source, self.config, self.case, self.scope, self.destination)
+
+    def test_verification_refuses_extra_or_insecure_bundle_files(self):
+        self.stage()
+        extra = self.destination / "unexpected"
+        extra.write_text("private")
+        extra.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "bundle inventory"):
+            exclusions.verify(self.fixture.source, self.config, self.case, self.scope, self.destination)
+        extra.unlink()
+        (self.destination / "receipt.json").chmod(0o644)
+        with self.assertRaises(ValueError):
+            exclusions.verify(self.fixture.source, self.config, self.case, self.scope, self.destination)
+
+    def test_verification_rejects_a_policy_hard_linked_to_the_bundle(self):
+        old = b'{"addresses":["abc123"]}\n'
+        self.policy.write_bytes(old)
+        self.policy.chmod(0o600)
+        self.value["pipelines"][0]["input"]["options"]["aircraft_exclusions_file"] = exclusions.DEFAULT_POLICY
+        self.write_config()
+        self.bind(policy=old)
+        self.stage()
+        self.policy.unlink()
+        os.link(self.destination / "aircraft-exclusions.json", self.policy)
+        with self.assertRaisesRegex(ValueError, "inputs must be distinct"):
+            exclusions.verify(self.fixture.source, self.config, self.case, self.scope, self.destination)
+
+    def test_verification_rechecks_source_after_regeneration(self):
+        self.stage()
+        original = exclusions.stage
+
+        def change(*args):
+            result = original(*args)
+            self.config.write_bytes(self.config.read_bytes() + b"\n")
+            return result
+
+        with patch.object(exclusions, "stage", side_effect=change):
+            with self.assertRaisesRegex(ValueError, "source changed"):
+                exclusions.verify(self.fixture.source, self.config, self.case, self.scope, self.destination)
+
+    def test_verification_rejects_a_bundle_file_replaced_by_a_symlink(self):
+        self.stage()
+        original = exclusions.stage
+
+        def change(*args):
+            result = original(*args)
+            policy = self.destination / "aircraft-exclusions.json"
+            moved = self.output_parent / "moved-policy"
+            policy.rename(moved)
+            policy.symlink_to(moved)
+            return result
+
+        with patch.object(exclusions, "stage", side_effect=change):
+            with self.assertRaisesRegex(ValueError, "symbolic links"):
+                exclusions.verify(self.fixture.source, self.config, self.case, self.scope, self.destination)
+
+    def test_cli_can_verify_a_bundle_without_printing_case_data(self):
+        self.stage()
+        result = subprocess.run(
+            [
+                sys.executable,
+                exclusions.__file__,
+                "--producer",
+                str(self.fixture.source),
+                "--config",
+                str(self.config),
+                "--case",
+                str(self.case),
+                "--scope",
+                str(self.scope),
+                "--verify-bundle",
+                str(self.destination),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout), {"held": True, "addresses": 1, "added": 1, "binding_changes": True}
+        )
+        self.assertNotIn(fixtures.ADDRESS, result.stdout)
+        self.assertNotIn(fixtures.MARKER, result.stdout)
 
     def test_existing_exclusions_are_preserved_and_normalized(self):
         old = b'{"addresses":["DEF456","~112233"]}\n'

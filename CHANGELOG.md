@@ -10,6 +10,8 @@ versions, and evidence contract versions are tracked separately.
 - A held aircraft-exclusion preparation command that preserves existing
   exclusions and records the proposed engine input binding. Activation and
   coordinated privacy erasure remain incomplete.
+- Verification of held exclusion bundles and a separately held producer copy
+  with the corresponding input binding, without changing installed state.
 - Private inbox checkpoints and explicit restore to a new database. The saved
   cursor, stream, generation, evidence mode, and batch inventory are checked
   against the retained feed before recovery.
