@@ -125,6 +125,20 @@ class PrivacyArchiveTests(unittest.TestCase):
             self.stage()
         self.assertFalse(self.destination.exists())
 
+    def test_event_id_shared_with_another_address_is_refused(self):
+        with closing(sqlite3.connect(self.archive)) as db, db:
+            db.execute("INSERT INTO events(id,hex) VALUES (1,?)", (fixtures.OTHER,))
+        with self.assertRaisesRegex(ValueError, "identifier belongs to multiple addresses"):
+            self.stage()
+        self.assertFalse(self.destination.exists())
+
+    def test_selected_event_without_an_integer_id_is_refused(self):
+        with closing(sqlite3.connect(self.archive)) as db, db:
+            db.execute("UPDATE events SET id=NULL WHERE hex=?", (fixtures.ADDRESS,))
+        with self.assertRaisesRegex(ValueError, "invalid identifier"):
+            self.stage()
+        self.assertFalse(self.destination.exists())
+
     def test_sidecar_is_refused_without_writing_a_replacement(self):
         self.archive.with_name(self.archive.name + "-wal").touch(mode=0o600)
         with self.assertRaisesRegex(ValueError, "sidecars"):

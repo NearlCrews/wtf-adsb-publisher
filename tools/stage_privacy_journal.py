@@ -367,6 +367,11 @@ def _groups(producer, journal, identity, selected, addresses, pipeline, detector
 def _remove_journal(journal, addresses, tables, *, require_selected):
     journal.execute("CREATE TEMP TABLE privacy_addresses(value TEXT PRIMARY KEY)")
     journal.executemany("INSERT INTO privacy_addresses VALUES (?)", [(value,) for value in addresses])
+    if journal.execute(
+        "SELECT 1 FROM events WHERE hex IN (SELECT value FROM privacy_addresses) "
+        "AND (id IS NULL OR typeof(id) != 'integer') LIMIT 1"
+    ).fetchone():
+        raise StageError("A selected journal event has an invalid identifier")
     journal.execute("CREATE TEMP TABLE privacy_events(value INTEGER PRIMARY KEY)")
     journal.execute(
         "INSERT INTO privacy_events SELECT id FROM events WHERE hex IN (SELECT value FROM privacy_addresses)"
@@ -376,6 +381,11 @@ def _remove_journal(journal, addresses, tables, *, require_selected):
         raise StageError("Journal event count exceeds the safety limit")
     if not event_count and require_selected:
         raise StageError("No selected address is present in the journal or identities")
+    if journal.execute(
+        "SELECT 1 FROM events e JOIN privacy_events p ON e.id=p.value "
+        "WHERE e.hex IS NULL OR e.hex NOT IN (SELECT value FROM privacy_addresses) LIMIT 1"
+    ).fetchone():
+        raise StageError("A journal event identifier belongs to multiple addresses")
     for name in ("event_reviews", "replay_pattern_fingerprints"):
         if (
             name in tables
