@@ -76,6 +76,7 @@ versions, and evidence contract versions are tracked separately.
 
 ### Changed
 
+- Publisher image source verification covers all shipped deployment files.
 - Privacy site coordination verifies its snapshot against the held ledger and
   an isolated restore of the staged Ghost database before installation.
 - A held static privacy installation omits old immutable assets, checks the

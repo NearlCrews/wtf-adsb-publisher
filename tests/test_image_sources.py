@@ -75,6 +75,30 @@ class ImageSourceTests(unittest.TestCase):
                 (root / "src" / name).write_text("{}")
             self.assertEqual(source_digest(root), before)
 
+    def test_deployment_sources_contribute_to_the_image_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in (*COPIED, "src/module.py", "deploy/host/templates/maintenance.py.in"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(name)
+            before = source_digest(root)
+            for name in (
+                "deploy/container/compose.yaml",
+                "deploy/ghost-preview/receive-autopilot.py",
+                "deploy/ghost-preview/privacy_site_retire.py",
+                "deploy/host/templates/maintenance.py.in",
+                "deploy/vps/bootstrap.sh",
+            ):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("synthetic changed content")
+                self.assertNotEqual(source_digest(root), before, name)
+                if name.endswith("maintenance.py.in"):
+                    path.write_text(name)
+                else:
+                    path.unlink()
+                self.assertEqual(source_digest(root), before, name)
+
 
 if __name__ == "__main__":
     unittest.main()
