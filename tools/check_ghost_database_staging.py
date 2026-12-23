@@ -12,10 +12,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import assess_privacy_ghost_database as database  # noqa: E402
+from tools import privacy_release_provenance as provenance
 from tools import restore_ghost_backup as restore
 from tools import stage_privacy_ghost_database as staging
 from tools import stage_privacy_publisher
-from wtf_adsb_publisher import autopilot  # noqa: E402
+from wtf_adsb_publisher import (
+    autopilot,  # noqa: E402
+    public_events,
+)
 
 
 def require(condition, message):
@@ -91,7 +95,9 @@ def main():
             owner = autopilot.owner_tag(record_id)
             term = "Synthetic target fixture"
             schema = """
-                CREATE TABLE posts (id VARCHAR(24) PRIMARY KEY, title TEXT);
+                CREATE TABLE posts (id VARCHAR(24) PRIMARY KEY, title TEXT, slug VARCHAR(191),
+                    type VARCHAR(32), status VARCHAR(32), visibility VARCHAR(32),
+                    published_at DATETIME, updated_at DATETIME, html TEXT);
                 CREATE TABLE tags (id VARCHAR(24) PRIMARY KEY, name VARCHAR(191));
                 CREATE TABLE posts_tags (id VARCHAR(24) PRIMARY KEY, post_id VARCHAR(24),
                     tag_id VARCHAR(24), FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE);
@@ -102,7 +108,9 @@ def main():
             """
             sql(mysql, schema)
             fixture = f"""
-                INSERT INTO posts VALUES ('{control}','Unrelated control');
+                INSERT INTO posts (id,title,slug,type,status,visibility,published_at,updated_at,html)
+                    VALUES ('{control}','Unrelated control','control','post','published','public',
+                            '2026-12-01 12:00:00','2026-12-01 12:00:00','<p>Control</p>');
                 INSERT INTO tags VALUES ('{tag_id}','{owner}');
                 INSERT INTO actions VALUES ('{"1" * 24}','{target}','post','{term}');
                 INSERT INTO actions VALUES ('{"2" * 24}','{tag_id}','tag','{owner}');
@@ -113,6 +121,50 @@ def main():
                 INSERT INTO mobiledoc_revisions VALUES ('{"7" * 24}','{control}','Unrelated legacy revision')
             """
             sql(mysql, fixture)
+            inventory = {
+                "schema_version": 1,
+                "complete": True,
+                "total": 1,
+                "as_of_utc": "2026-12-01T12:00:00Z",
+                "posts": [
+                    {
+                        "id": control,
+                        "slug": "control",
+                        "status": "published",
+                        "visibility": "public",
+                        "published_at": "2026-12-01T12:00:00Z",
+                        "updated_at": "2026-12-01T12:00:00Z",
+                        "html": "<p>Control</p>",
+                        "tags": [],
+                    }
+                ],
+                "pages": [],
+                "counts": {
+                    "posts": 1,
+                    "pages": 0,
+                    "posts_by_status": {"published": 1},
+                    "pages_by_status": {},
+                    "duplicate_slugs": [],
+                },
+            }
+            verified_inventory = provenance.compare_ghost(mysql, inventory, {target})
+            require(verified_inventory["total"] == 1, "Ghost inventory comparison failed")
+            ledger = public_events.new_ledger("2026-11-01")
+            snapshot = public_events.export_snapshot(
+                ledger, mode="published", as_of=inventory["as_of_utc"], inventory=verified_inventory
+            )
+            held = {**ledger, "privacy_ledger_staging": True}
+            require(
+                provenance.compare_snapshot(held, verified_inventory, snapshot)["events"] == 0,
+                "Held snapshot comparison failed",
+            )
+            changed = {**inventory, "posts": [{**inventory["posts"][0], "html": "changed"}]}
+            try:
+                provenance.compare_ghost(mysql, changed, {target})
+            except ValueError:
+                pass
+            else:
+                raise ValueError("Changed Ghost inventory was not refused")
             scope = {
                 "post_owners": {target: {record_id}},
                 "owner_tags": {owner},
@@ -122,7 +174,7 @@ def main():
                 "identifiers": [target, owner, record_id, event_id],
                 "assessment": {"post_revisions_included": True, "candidates": []},
             }
-            sql(mysql, f"INSERT INTO posts VALUES ('{target}','{term}')")
+            sql(mysql, f"INSERT INTO posts (id,title) VALUES ('{target}','{term}')")
             try:
                 staging._remove(mysql, scope)
             except ValueError:

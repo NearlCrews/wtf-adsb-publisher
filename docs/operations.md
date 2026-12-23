@@ -868,17 +868,33 @@ Ghost package, verify the exchange under its locks, and install the checked
 archive through the website's root-owned Ghost receiver:
 
 ```sh
-.venv/bin/python tools/privacy_ghost_coordinator.py "${ghost_args[@]}" --assessment /private/assessments/case-001/assessment.json --archive /private/release/release.tar.gz --release-sha256 RELEASE_SHA256 site-install
+.venv/bin/python tools/privacy_ghost_coordinator.py "${ghost_args[@]}" --assessment /private/assessments/case-001/assessment.json --ghost-inventory /private/inventory/ghost-inventory.json --ghost-backup /private/backup/ghost.tar --archive /private/release/release.tar.gz --release-sha256 RELEASE_SHA256 site-install
 ```
 
 The static receiver and its two dependencies must match the root-owned Ghost
 receiver source. The candidate must keep exactly the previously published
 record IDs apart from those selected by the case. The coordinator checks the
-local hold before and after transfer, but does not establish that the archive
-was generated from the held Ghost data. It does not retire the rollback,
-clean backups, or release the static hold. A complete release procedure is not
-yet available. Do not use these intermediate phases for a live case until
-those steps are in place; retain all holds if an installation is interrupted.
+local hold before and after transfer. Before transfer, it restores the held
+Ghost SQL and content into isolated containers, compares the assessed post and
+tag inventory with the restored database, and compares the release snapshot
+with an in-memory copy of the held ledger and that inventory. After a successful
+installation it writes a private `site-install.json` receipt inside the local
+transaction, binding the case, backup, inventory, release, snapshot, and site.
+The receipt is idempotent and cannot be overwritten with different evidence.
+An interrupted
+check can leave a private `.privacy-provenance-*` directory containing a
+restore marker and sensitive data. After confirming the process has stopped,
+clean its isolated Docker resources before removing that directory:
+
+```sh
+.venv/bin/python -c 'import sys; from pathlib import Path; from tools import restore_ghost_backup as r; p = Path(sys.argv[1]); r.cleanup(p / "restore.json", p)' /private/release/.privacy-provenance-EXAMPLE
+```
+
+This verifies the snapshot, not how the archive's HTML was
+rendered. The coordinator does not retire the rollback, clean backups, or
+release the static hold. A complete release procedure is not yet available.
+Do not use these intermediate phases for a live case until those steps are in
+place; retain all holds if an installation is interrupted.
 
 With the SSH alias for the static host in `STATIC_HOST`, first assess the
 current production site and its rollback copy:

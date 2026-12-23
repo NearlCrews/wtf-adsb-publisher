@@ -21,6 +21,7 @@ from tools import install_privacy_local as local
 from tools import prepare_privacy_static as static_request
 from tools import privacy_ghost_baseline as baseline
 from tools import privacy_ghost_candidate as candidate
+from tools import privacy_release_provenance as provenance
 from tools import run_container_job as jobs
 from tools import stage_privacy_ledger as ledger
 from tools import stage_privacy_producer as producer
@@ -109,24 +110,83 @@ def run_phase(runner, transaction, package, expected_sha256, phase, transport):
     return result
 
 
+def _site_receipt(transaction, receipt):
+    """Keep a private, immutable record for later coordinated recovery."""
+    destination = transaction / "site-install.json"
+    if destination.exists() or destination.is_symlink():
+        producer._private_file(destination)
+        if wire.canonical(publisher._read_json(destination)) != wire.canonical(receipt):
+            raise ValueError("A different privacy site receipt already exists")
+        return
+    descriptor, name = tempfile.mkstemp(prefix=".privacy-site-receipt-", dir=transaction)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(wire.canonical(receipt) + b"\n")
+            output.flush()
+            os.fsync(output.fileno())
+        try:
+            os.link(name, destination, follow_symlinks=False)
+        except FileExistsError:
+            producer._private_file(destination)
+            if wire.canonical(publisher._read_json(destination)) != wire.canonical(receipt):
+                raise ValueError("A different privacy site receipt already exists") from None
+        jobs.sync_directory(transaction)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _check_site_receipt(transaction, expected):
+    path = transaction / "site-install.json"
+    if not path.exists() and not path.is_symlink():
+        return
+    producer._private_file(path)
+    saved = publisher._read_json(path)
+    if (
+        not isinstance(saved, dict)
+        or set(saved) != set(expected) | {"site_sha256"}
+        or any(
+            type(saved.get(key)) is not type(value) or saved.get(key) != value
+            for key, value in expected.items()
+        )
+        or not isinstance(saved["site_sha256"], str)
+        or not local.DIGEST.fullmatch(saved["site_sha256"])
+    ):
+        raise ValueError("A different privacy site receipt already exists")
+
+
 def install_site(
-    runner, transaction, package, expected_sha256, assessment, archive, release_sha256, transport
+    runner,
+    transaction,
+    package,
+    expected_sha256,
+    assessment,
+    inventory,
+    backup,
+    archive,
+    release_sha256,
+    transport,
 ):
     """Bind a scanned static release to the locally held and remote Ghost cases."""
     if not callable(transport):
         raise ValueError("Invalid Ghost coordination transport")
-    transaction, package, assessment, archive = (
-        Path(path).absolute() for path in (transaction, package, assessment, archive)
+    transaction, package, assessment, inventory, backup, archive = (
+        Path(path).absolute() for path in (transaction, package, assessment, inventory, backup, archive)
     )
     manifest, before = _local_evidence(runner, transaction, package, expected_sha256)
     record = publisher._read_json(transaction / "transaction.json")
     evidence = {item["name"]: item for item in record["evidence"]}
     case, ownership = Path(evidence["case"]["path"]), Path(evidence["ghost_ownership"]["path"])
     hold = Path(runner.config["activation_hold"]).absolute()
-    paths = (case, ownership, assessment, archive, hold)
+    states = [item["live"] for item in record["targets"] if item.get("name") == "state"]
+    if len(states) != 1:
+        raise ValueError("The held publisher state is ambiguous")
+    state = Path(states[0])
+    held_ledger = state / "ledger.json"
+    paths = (case, ownership, assessment, inventory, backup, archive, hold, held_ledger)
     for path in paths:
         producer._private_file(path)
     signatures = {path: ledger._signature(path) for path in paths}
+    assessed = publisher._read_json(assessment)
     if (
         replacement._digest(case) != manifest["case_sha256"]
         or replacement._digest(ownership) != manifest["ghost_ownership_sha256"]
@@ -144,6 +204,39 @@ def install_site(
         request_path = Path(temporary) / "request.json"
         static_request.prepare(case, ownership, assessment, hold, request_path)
         checked = static_release.verify(request_path, hold, archive, release_sha256)
+        proof = provenance.verify_held_release(
+            held_ledger,
+            case,
+            ownership,
+            assessment,
+            inventory,
+            backup,
+            package,
+            expected_sha256,
+            archive,
+            release_sha256,
+            manifest,
+        )
+        if (
+            not isinstance(proof, dict)
+            or set(proof) != {"snapshot_id", "events"}
+            or not isinstance(proof["snapshot_id"], str)
+            or not local.DIGEST.fullmatch(proof["snapshot_id"])
+            or type(proof["events"]) is not int
+            or proof["events"] < 0
+        ):
+            raise ValueError("Static release provenance is invalid")
+        receipt_base = {
+            "version": 1,
+            "held": True,
+            **binding,
+            "release_sha256": release_sha256,
+            "snapshot_id": proof["snapshot_id"],
+            "events": proof["events"],
+            "inventory_sha256": assessed["ghost_inventory_sha256"],
+            "backup_sha256": manifest["ghost_backup_sha256"],
+        }
+        _check_site_receipt(transaction, receipt_base)
         request = publisher._read_json(request_path, static_request.MAX_REQUEST)
         header = wire.canonical({"request": request, "release_sha256": release_sha256}) + b"\n"
         if len(header) > static_request.MAX_REQUEST:
@@ -188,6 +281,10 @@ def install_site(
         or not local.DIGEST.fullmatch(result["privacy_site_sha256"])
     ):
         raise ValueError("Static receiver returned an invalid privacy installation receipt")
+    _site_receipt(
+        transaction,
+        {**receipt_base, "site_sha256": result["privacy_site_sha256"]},
+    )
     return result
 
 
@@ -204,6 +301,8 @@ def main():
     parser.add_argument("--ssh-known-hosts", type=Path, required=True)
     parser.add_argument("--ssh-host-key-alias", required=True)
     parser.add_argument("--assessment", type=Path)
+    parser.add_argument("--ghost-inventory", type=Path)
+    parser.add_argument("--ghost-backup", type=Path)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--release-sha256")
     parser.add_argument("phase", choices=sorted(PHASES | {"site-install"}))
@@ -215,20 +314,42 @@ def main():
             args.ssh_target, args.ssh_key, args.ssh_known_hosts, args.ssh_host_key_alias
         )
         if args.phase == "site-install":
-            if args.assessment is None or args.archive is None or args.release_sha256 is None:
-                raise ValueError("Static installation needs an assessment, archive, and release digest")
+            if any(
+                value is None
+                for value in (
+                    args.assessment,
+                    args.ghost_inventory,
+                    args.ghost_backup,
+                    args.archive,
+                    args.release_sha256,
+                )
+            ):
+                raise ValueError(
+                    "Static installation needs the assessed inventory, backup, archive, and release digest"
+                )
             result = install_site(
                 runner,
                 args.transaction,
                 args.package,
                 args.package_sha256,
                 args.assessment,
+                args.ghost_inventory,
+                args.ghost_backup,
                 args.archive,
                 args.release_sha256,
                 transport,
             )
         else:
-            if args.assessment is not None or args.archive is not None or args.release_sha256 is not None:
+            if any(
+                value is not None
+                for value in (
+                    args.assessment,
+                    args.ghost_inventory,
+                    args.ghost_backup,
+                    args.archive,
+                    args.release_sha256,
+                )
+            ):
                 raise ValueError("Static installation options require the site-install phase")
             result = run_phase(
                 runner, args.transaction, args.package, args.package_sha256, args.phase, transport

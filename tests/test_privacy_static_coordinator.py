@@ -40,11 +40,22 @@ class StaticCoordinatorTests(unittest.TestCase):
         self.hold = root / "activation.hold"
         self.hold.touch(mode=0o600)
         self.runner = SimpleNamespace(config={"activation_hold": str(self.hold)})
+        state = root / "state"
+        state.mkdir(mode=0o700)
+        (state / "ledger.json").write_text("{}")
+        (state / "ledger.json").chmod(0o600)
+        self.inventory = root / "inventory.json"
+        self.inventory.write_text("{}")
+        self.inventory.chmod(0o600)
+        assessed = json.loads(source.assessment.read_text())
+        assessed["ghost_inventory_sha256"] = replacement._digest(self.inventory)
+        source.write(source.assessment, assessed)
         record = {
             "evidence": [
                 {"name": "case", "path": str(source.case)},
                 {"name": "ghost_ownership", "path": str(source.ownership)},
-            ]
+            ],
+            "targets": [{"name": "state", "live": str(state)}],
         }
         (self.transaction / "transaction.json").write_text(json.dumps(record))
         (self.transaction / "transaction.json").chmod(0o600)
@@ -62,9 +73,15 @@ class StaticCoordinatorTests(unittest.TestCase):
             "case_sha256": replacement._digest(source.case),
             "ghost_ownership_sha256": replacement._digest(source.ownership),
             "assessment_sha256": replacement._digest(source.assessment),
+            "ghost_backup_sha256": replacement._digest(source.backup),
         }
         patcher = patch.object(
             coordinator, "_local_evidence", side_effect=lambda *_: (self.manifest.copy(), {})
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch.object(
+            coordinator.provenance, "verify_held_release", return_value={"events": 1, "snapshot_id": "e" * 64}
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -76,6 +93,8 @@ class StaticCoordinatorTests(unittest.TestCase):
             self.package,
             self.package_digest,
             self.source.assessment,
+            self.inventory,
+            self.source.backup,
             self.archive,
             self.digest,
             transport,
@@ -106,6 +125,9 @@ class StaticCoordinatorTests(unittest.TestCase):
         self.assertTrue(result["healthy"])
         self.assertEqual(result["sha256"], self.digest)
         self.assertTrue((self.static.root / "privacy-release.hold").is_file())
+        receipt = self.transaction / "site-install.json"
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(receipt.read_text())["snapshot_id"], "e" * 64)
 
     def test_changed_case_or_assessment_cannot_reach_remote(self):
         calls = []
@@ -133,6 +155,32 @@ class StaticCoordinatorTests(unittest.TestCase):
     def test_invalid_site_receipt_fails_closed(self):
         with self.assertRaisesRegex(ValueError, "invalid privacy installation receipt"):
             self.install(lambda *_: {"healthy": True})
+
+    def test_unverified_provenance_never_reaches_remote(self):
+        calls = []
+        coordinator.provenance.verify_held_release.side_effect = ValueError("snapshot differs")
+        with self.assertRaisesRegex(ValueError, "snapshot differs"):
+            self.install(lambda *args: calls.append(args))
+        self.assertEqual(calls, [])
+
+    def test_site_receipt_is_private_idempotent_and_never_overwritten(self):
+        value = {"version": 1, "held": True}
+        coordinator._site_receipt(self.transaction, value)
+        coordinator._site_receipt(self.transaction, value)
+        path = self.transaction / "site-install.json"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        with self.assertRaisesRegex(ValueError, "different privacy site receipt"):
+            coordinator._site_receipt(self.transaction, {"version": 1, "held": False})
+        with self.assertRaisesRegex(ValueError, "different privacy site receipt"):
+            coordinator._site_receipt(self.transaction, {"version": 1, "held": 1})
+        self.assertEqual(json.loads(path.read_text()), value)
+
+    def test_conflicting_prior_receipt_never_reaches_remote(self):
+        coordinator._site_receipt(self.transaction, {"version": 1, "held": True})
+        calls = []
+        with self.assertRaisesRegex(ValueError, "different privacy site receipt"):
+            self.install(lambda *args: calls.append(args))
+        self.assertEqual(calls, [])
 
     def test_evidence_changed_during_preflight_never_reaches_remote(self):
         original = coordinator.static_release.verify

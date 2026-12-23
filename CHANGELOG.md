@@ -76,6 +76,8 @@ versions, and evidence contract versions are tracked separately.
 
 ### Changed
 
+- Privacy site coordination verifies its snapshot against the held ledger and
+  an isolated restore of the staged Ghost database before installation.
 - A held static privacy installation omits old immutable assets, checks the
   replacement, and blocks ordinary releases until coordinated recovery.
 - Publisher image builds retain the image selected by scheduled jobs before
