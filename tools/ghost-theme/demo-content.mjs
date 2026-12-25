@@ -378,9 +378,9 @@ export const pages = [
     slug: "field-guide",
     title: "Reading aircraft observations",
     // The date of the last content change, and that content's pageDigest.
-    updated: "2026-11-04T00:00:00Z",
+    updated: "2026-12-25T00:00:00Z",
     contentSha256:
-      "3e341dfe442cf800449fa0fe2e93e7bc4c47a58b698fead794f56eeffb627c7b",
+      "1bea7f3523cdc2d61534c27f4abe7fa6e869645b76fe124fb8596c4d1124686d",
     custom_excerpt:
       "How to read aircraft identities, positions, and measurements, and how to tell a report from an explanation.",
     html: `<p>Aircraft tracking combines messages about identity and movement into a sequence of observations. The source, timing, and quality of those messages decide which conclusions a record supports.</p>

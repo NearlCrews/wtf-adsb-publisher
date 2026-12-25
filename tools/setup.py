@@ -88,7 +88,7 @@ SUPPORT_URL_LIMIT = 2000
 # site_identity._CONTROL: control characters, the line and paragraph separators, and the
 # byte order mark.
 CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ufeff]")
-MODELS = ("gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-astra")
+MODELS = ("gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-astra")
 EXAMPLE_ORIGIN = "https://example.com"
 PROBE_TIMEOUT = 5
 
@@ -139,7 +139,7 @@ QUESTIONS = (
     Question("Delivery", "ssh.known_hosts_file", "path"),
     Question("Delivery", "ssh.host_key_alias", "string"),
     Question("AI", "ai.enabled", "boolean", False),
-    Question("AI", "ai.public_model", "choice", "gpt-6.1-sol", choices=MODELS),
+    Question("AI", "ai.public_model", "choice", "gpt-6.2-sol", choices=MODELS),
     Question("AI", "ai.reasoning_effort", "choice", "low", choices=("low", "medium", "high")),
     Question("AI", "ai.daily_budget_usd", "number", 1.0, minimum=0, maximum=1000),
     Question("AI", "ai.public_reserve_usd", "number", 0.75, minimum=0, maximum=1000),

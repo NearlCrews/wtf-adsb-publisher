@@ -47,6 +47,7 @@ class NewEvidenceValidates(unittest.TestCase):
             {**wind, "source": "nws"},
             {**wind, "direction_deg": 400},
             {**wind, "hour": "noon"},
+            {**wind, "hour": "2026-11-05T24:00"},
             {**wind, "hour": "2026-11-04T12:00"},
         ):
             with self.subTest(wind=bad):
@@ -56,6 +57,14 @@ class NewEvidenceValidates(unittest.TestCase):
         for change in (
             {"day": "5 November"},
             {"east_addresses": -1},
+            {"east_addresses": 29},
+            {"west_addresses": 10**400},
+            {"east_quartiles_kn": [570, 580]},
+            {"west_quartiles_kn": [270, 390]},
+            {"east_median_kn": 529, "east_quartiles_kn": [510, 540], "asymmetry_kn": 149},
+            {"asymmetry_kn": 180.25},
+            {"asymmetry_kn": 181},
+            {"altitude_floor_ft": 27000},
             {"west_addresses": 2.5},
             {"east_median_kn": "fast"},
             {"west_median_kn": None},

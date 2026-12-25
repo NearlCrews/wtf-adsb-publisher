@@ -4017,7 +4017,7 @@ FIXED_HEADLINES = {
         "First {country} address spotted: {ident}",
     ),
     "first_operator_here": ("{operator} spotted for the first time",),
-    "winds_aloft_day": ("Strong winds aloft on {day_long}",),
+    "winds_aloft_day": ("Higher eastbound ground speeds on {day_long}",),
     "unregistered_address": ("Address {hex_upper} flew with no registry entry",),
 }
 FIXED_HEADLINE_KINDS = frozenset(FIXED_HEADLINES)
@@ -5446,6 +5446,11 @@ def story_issues(story, packet_or_facts, *, new=True):
     issues = _shape_issues(story, names, listed, fixed_headline=fixed is not None, question_allowed=question)
     if not isinstance(story, dict):
         return issues
+    if fixed and not new and kind == "winds_aloft_day":
+        # Earlier editions named the wind hypothesis in the headline. Keep the exact dated form.
+        legacy = fixed[0].replace("Higher eastbound ground speeds on ", "Strong winds aloft on ")
+        if story.get("headline") == legacy:
+            fixed = (legacy, fixed[1])
     if fixed and story.get("headline") != fixed[0]:
         issues.append("headline:not_fixed")
     # A published headline keeps the names its form gives, the aircraft and its entry or State; only

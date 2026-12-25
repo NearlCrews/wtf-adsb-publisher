@@ -98,6 +98,8 @@ You may add one section with scope "type" that gives the aircraft type in at mos
 one sentence; the publisher keeps only its first sentence. Leave it out when the
 sources say nothing useful about the type.
 
+Use the page itself for each claim. A search snippet or a page that only links
+to the evidence is insufficient. Leave out claims the consulted pages dispute.
 Use your web search tool before writing. You have ONE search call: formulate a
 query that finds at least two substantive official sources, such as aviation
 authorities, standards bodies, manufacturers, or museums. Keep the sections to
@@ -539,6 +541,8 @@ wrong. Name no aircraft type, registration, operator, person, or place other tha
 allocation State. Write every heading in sentence case. Write reason as one sentence
 that gives readers a concrete fact from the sections.
 
+Use the page itself for each claim. A search snippet or a page that only links
+to the evidence is insufficient. Leave out claims the consulted pages dispute.
 Use your web search tool before writing. You have ONE search call: write a query that
 finds official pages from aviation authorities, registries, or standards bodies about
 aircraft addresses and registration. Keep the sections to 220-380 words in all, each
@@ -827,10 +831,13 @@ TYPE_SCHEMA = {
     },
 }
 TYPE_INSTRUCTIONS = """Collect short, sourced facts about one aircraft type for an aviation journal.
+Use the page itself for each claim. A search snippet or a page that only links
+to the evidence is insufficient. Leave out claims the consulted pages dispute.
 Use your web search tool before writing. You have ONE search call: write a query
 that finds official manufacturer, operator, or museum pages about this type.
 Return up to six facts. Each fact is one plain sentence of 30 words or fewer,
 supported by one page you consulted in this request, and names that page's ID.
+Write dates day first, for example "15 September 1991". Omit an uncertain date.
 Good facts say when the type first flew or entered service, what kind of
 aircraft it is, a design feature a reader would notice, who builds it, or how
 it relates to another type. Paraphrase; do not quote. Use dated historical facts

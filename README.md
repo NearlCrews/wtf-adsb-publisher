@@ -24,8 +24,8 @@ similar harness and say "set this up"; [AGENTS.md](AGENTS.md) guides it.
   and an SSH host that serves the static copy. [Hosting the site](docs/hosting.md)
   lists what the host needs.
 - An OpenAI API key for the writers, the only paid service. Without one, set
-  `AI_ENABLED=false` in `ai.env` and leave the key file empty: stories still
-  publish in their deterministic wording.
+  `AI_ENABLED=false` in `ai.env` and leave the key file empty. The publisher
+  can still use templates for stories.
 
 ## Quick start with Docker
 
@@ -73,6 +73,10 @@ Then fill in these files under `$P`:
   `configuration_files` in `jobs.json`.
 - `config/ai.env`: `AI_DAILY_BUDGET_USD` is the daily cap (default $1.00); keep
   it at or above `AI_PUBLIC_RESERVE_USD`, or the writers refuse to start.
+  The example leaves paid writing off. Set `AI_ENABLED=true` only when you
+  want to pay for writing and research. Version 0.2.0 defaults to
+  `gpt-6.2-sol` for both. Existing `AI_PUBLIC_MODEL` settings still take
+  precedence. See the [model options](docs/setup-interview.md#ai).
 - `config/compose.env`: `PUBLISHER_IMAGE` is the ID that
   `docker image inspect --format '{{.Id}}' wtf-adsb-publisher:local` prints,
   and `ENGINE_FEED_DIR` is the engine's feed directory.

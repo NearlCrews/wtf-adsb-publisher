@@ -5,6 +5,30 @@ versions, and evidence contract versions are tracked separately.
 
 ## Unreleased
 
+## 0.2.0 (2026-12-25)
+
+Use with Engine 0.2.0. Back up the feed, both applications' private state,
+the website, and the running images together before upgrading. This release
+keeps plugin API 1 and the existing evidence contract.
+
+### Writing and evidence
+
+- Wind stories lead with the observed difference between eastbound and
+  westbound ground speeds. The comparison can include different aircraft
+  classes and altitudes. The publisher checks the sample size, altitude
+  floor, speed range, quartiles, and rounded median gap before using it.
+- The repetition check compares original sentences separately from the
+  required context and limitations. It still checks copied prose, openings,
+  headlines, and summaries. Earlier dated headlines remain valid.
+- Story prompts distinguish a status report from a transmitted squawk,
+  keep runway interpretations conditional, and give specific revision
+  instructions. Research prompts require support from the cited pages.
+- Public writing and research default to GPT-6.2 Sol. Explicit model settings
+  still apply. Paid writing starts disabled in the example configuration.
+  Spending limits are unchanged. Invalid cache counts receive no discount.
+- Refresh the Python and JavaScript locks, Stylelint, and the pinned Python
+  base image.
+
 ### Added
 
 - A recoverable held exclusion transition that installs the policy, engine
@@ -186,6 +210,14 @@ versions, and evidence contract versions are tracked separately.
 - The startup reconciler retries every 30 seconds, at most ten times in 15
   minutes, when Docker is not answering yet at boot. It failed once and stayed
   failed before.
+
+### Known limits
+
+- Receiver coverage, stale database entries, and missing reports can affect
+  a finding. A track alone cannot establish a crew's actions or intentions.
+- A model can still produce an unsupported claim. The fact and privacy checks
+  remain in effect, and a failed candidate may leave a story unwritten.
+- The new wording applies to new stories. The upgrade does not rewrite the archive.
 
 ## 0.1.0 (2026-11-01)
 

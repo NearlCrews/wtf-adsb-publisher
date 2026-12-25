@@ -820,6 +820,15 @@ class WriterTests(unittest.TestCase):
         # Another kind's own limit stays the story's only limit sentence.
         self.assertNotIn("who was aboard", writer.kind_note("rapid_descent"))
 
+    def test_evidence_limits_and_retry_instructions(self):
+        for kind in ("special_squawk_7700", "archive_squawk_7600", "special_use_code"):
+            self.assertIn("Never infer a numeric code", writer.kind_note(kind))
+        for kind in ("possible_go_around", "holding_stack", "departure_return", "prolonged_holding"):
+            self.assertIn("interpretation conditional", writer.kind_note(kind))
+        self.assertIn("different aircraft types and altitudes", writer.kind_note("winds_aloft_day"))
+        self.assertIn("body_similar or body_contained", writer.PUBLIC_STORY_INSTRUCTIONS)
+        self.assertIn("Keep required wording intact", writer.PUBLIC_STORY_INSTRUCTIONS)
+
     def test_notes_exist_for_new_kinds_and_instructions_carry_the_new_rules(self):
         for kind in (
             "winds_aloft_day",
@@ -909,7 +918,7 @@ class WriterTests(unittest.TestCase):
                 "Eastbound aircraft had a median ground speed of 560 knots against 380 knots westbound.",
                 "On 20 September 2026, the median eastbound ground speed was 560 knots, and the westbound "
                 "median was 380 knots. The comparison rests on 35 aircraft eastbound and 33 aircraft westbound.",
-                "One eastbound jet in the comparison that day was N791TX, an Airbus A321neo by its database "
+                "One eastbound aircraft in the comparison that day was N791TX, an Airbus A321neo by its database "
                 "record.",
                 [
                     "The gap is consistent with strong winds aloft.",
@@ -1773,7 +1782,8 @@ class WriterTests(unittest.TestCase):
 
     def test_the_public_model_has_a_pinned_price_and_unknown_models_fall_back(self):
         self.assertIn(writer.MODEL, explain.PRICES)
-        self.assertEqual(explain.PRICES_CHECKED, "2026-10-06")
+        self.assertEqual(explain.PRICES_CHECKED, "2026-12-25")
+        self.assertEqual(explain.PRICES["gpt-6.2-sol"], explain.PRICES["gpt-6.1-sol"])
         self.assertEqual(explain.FALLBACK_MODEL, "gpt-6-luna")
         script = (
             "import sys; sys.path.insert(0, 'src'); from wtf_adsb_publisher import explain;"
@@ -2201,7 +2211,10 @@ class WriterUnitTests(unittest.TestCase):
         self.assertTrue(attributions)
         self.assertEqual(
             avoid["attribution_skeletons"],
-            [writer.engine._skeleton(sentence, ()) for sentence in attributions],
+            [
+                writer.engine._skeleton(sentence, writer.engine._entry_names(nearby[0]))
+                for sentence in attributions
+            ],
         )
         body = json.loads(
             writer.request_data(
@@ -2386,10 +2399,9 @@ class WriterUnitTests(unittest.TestCase):
         cached = {**usage, "input_tokens_details": {"cached_tokens": 8000}}
         expected = 2000 * prices[0] + 8000 * prices[0] * explain.CACHED_INPUT_FACTOR + 1000 * prices[1]
         self.assertAlmostEqual(explain.estimated_usage(cached, prices=prices)[2], expected)
-        # A cached count above the input count is capped at it.
+        # Impossible usage must never free budget by claiming the whole input was cached.
         over = {**usage, "input_tokens_details": {"cached_tokens": 50000}}
-        capped = 10000 * prices[0] * explain.CACHED_INPUT_FACTOR + 1000 * prices[1]
-        self.assertAlmostEqual(explain.estimated_usage(over, prices=prices)[2], capped)
+        self.assertAlmostEqual(explain.estimated_usage(over, prices=prices)[2], full)
         # No breakdown, or an unreadable one, is no cache.
         for details in (None, {}, {"cached_tokens": -1}, {"cached_tokens": "8000"}, "8000"):
             with self.subTest(details=details):

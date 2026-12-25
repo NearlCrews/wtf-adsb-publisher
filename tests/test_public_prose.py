@@ -1443,7 +1443,11 @@ class NewProseRules(unittest.TestCase):
     def test_fixed_headlines_for_new_kinds(self):
         cases = (
             ("first_operator_here", {"fs.operator": "Qantas"}, "Qantas spotted for the first time"),
-            ("winds_aloft_day", {"wind.day": "2026-11-05"}, "Strong winds aloft on 5 November 2026"),
+            (
+                "winds_aloft_day",
+                {"wind.day": "2026-11-05"},
+                "Higher eastbound ground speeds on 5 November 2026",
+            ),
             ("unregistered_address", {"id.hex": "a1b2c3"}, "Address A1B2C3 flew with no registry entry"),
         )
         for kind, changes, headline in cases:
@@ -1842,7 +1846,13 @@ class NewProseRules(unittest.TestCase):
         self.assertIn("claim:unhedged_hypothesis", public_prose.story_issues(bare, facts))
         # The fixed winds headline is the engine's, never an unhedged hypothesis.
         facts, story = kind_story("winds_aloft_day")
-        self.assertTrue(story["headline"].startswith("Strong winds aloft on "))
+        self.assertTrue(story["headline"].startswith("Higher eastbound ground speeds on "))
+        legacy = {
+            **story,
+            "headline": story["headline"].replace("Higher eastbound ground speeds", "Strong winds aloft"),
+        }
+        self.assertEqual(public_prose.story_issues(legacy, facts, new=False), [])
+        self.assertIn("headline:not_fixed", public_prose.story_issues(legacy, facts))
         self.assertEqual(public_prose.story_issues(story, facts), [])
 
     def test_turn_rate_forms(self):

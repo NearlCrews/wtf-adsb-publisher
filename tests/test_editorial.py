@@ -1826,6 +1826,24 @@ class FinalReviewTests(unittest.TestCase):
 
 
 class WhatTheDataSupport(unittest.TestCase):
+    def test_shared_context_and_limitations_do_not_make_distinct_bodies_duplicates(self):
+        for kind, values in (
+            ("winds_aloft_day", {}),
+            ("foreign_military", {"fm_basis": "the address block"}),
+            ("above_rated_speed", {"airspeed_origin": "the aircraft's own report"}),
+        ):
+            with self.subTest(kind=kind):
+                fixed = public_prose.REQUIRED_SENTENCES[kind].format(**values)
+                shared = [story_facts.KIND_CONTEXT.get(kind, ""), fixed]
+                old = {
+                    "date": "2026-11-05",
+                    "kind": kind,
+                    "paragraphs": ["The comparison covered an afternoon.", *shared],
+                }
+                new = {"date": "2026-11-06", "paragraphs": ["Ten reports arrived just before dawn.", *shared]}
+                self.assertEqual(editorial.variety_issues(new, [old], kind=kind), [])
+                self.assertIn("body_similar", editorial.variety_issues(old, [old], kind=kind))
+
     """Story text that claims no more than the saved measurements show."""
 
     def stories(self, kind, count=8):
@@ -1840,7 +1858,9 @@ class WhatTheDataSupport(unittest.TestCase):
         for story in rendered:
             with self.subTest(angle=story["angle"]):
                 self.assertNotRegex(self.texts(story), r"(?i)fastest|reflects wind")
-        self.assertTrue(any("one eastbound jet in the comparison" in self.texts(s).lower() for s in rendered))
+        self.assertTrue(
+            any("one eastbound aircraft in the comparison" in self.texts(s).lower() for s in rendered)
+        )
         for text in editorial.BUILDERS["wind_hyp"]:
             self.assertIn("is consistent with strong winds aloft", text)
             self.assertNotIn("reflects", text)

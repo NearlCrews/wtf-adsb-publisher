@@ -1322,7 +1322,7 @@ def _norm(facts, packet, kind):
 
 def _winds(facts, sources, packet, identity):
     """A winds-aloft day: its date, both medians and counts, their difference, the modelled wind
-    when the engine attached one, and the finding's own aircraft, one eastbound jet in the comparison, as p.1."""
+    when the engine attached one, and the finding's own aircraft, one eastbound aircraft in the comparison, as p.1."""
     block = _dict(packet, "winds_aloft")
     if not block:
         return

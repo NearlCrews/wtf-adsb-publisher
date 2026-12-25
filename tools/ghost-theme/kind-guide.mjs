@@ -268,10 +268,10 @@ export const KIND_GUIDE = {
   },
   winds_aloft_day: {
     name: "Winds aloft day",
-    what: "A day when jets at cruising height ran far faster eastbound than westbound.",
+    what: "A day when the eastbound median ground speed at cruising height was much higher than the westbound median.",
     why: "A gap that large fits a strong westerly wind at cruising height, such as a jet stream overhead.",
     falseAlarms:
-      "A different mix of aircraft types in each direction can widen the gap. The site never measures the wind itself, and any wind figures shown are model forecasts.",
+      "Differences in aircraft types, altitudes, and flight times can widen the gap. The site never measures the wind itself, and any wind figures shown are model forecasts.",
   },
   special_squawk_7400: {
     name: "Squawk 7400",

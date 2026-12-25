@@ -339,13 +339,13 @@ export const topicCopy = {
     ],
   },
   "winds-aloft": {
-    title: "Winds aloft: eastbound and westbound jet speeds",
-    heading: "Winds aloft: days when eastbound jets far outran westbound ones",
+    title: "Winds aloft: eastbound and westbound ground speeds",
+    heading: "Winds aloft: days when eastbound flights moved much faster",
     description:
-      "Days when jets at cruising height moved much faster over the ground eastbound than westbound, with the counts and medians behind each comparison.",
+      "Days when aircraft at cruising height moved much faster over the ground eastbound than westbound, with the counts and medians behind each comparison.",
     intro: [
-      "Jets at cruising height fly through air that is itself moving. On a day with strong winds aloft, eastbound flights over this receiver run far faster over the ground than westbound ones at the same heights. This topic collects days when the median ground speed of eastbound jets at or above 28,000 feet exceeded the westbound median by 150 knots or more, with at least 30 aircraft each way.",
-      "Ground speed is an aircraft's speed through the air plus the wind along its track, so a gap this large between the two directions is consistent with a strong westerly wind at those heights. The site measures ground speeds and never the wind itself. When a story shows a wind speed and direction from Open-Meteo, those figures are a model forecast for one grid cell at the 250 hPa pressure level, near 34,000 feet, not an observation. A story here is about the day, so no single aircraft is its subject. It may name one eastbound jet in the comparison once, as an example.",
+      "Each day the receiver compares eastbound and westbound flights at or above 28,000 feet. Each aircraft address contributes one median ground speed per direction. A day qualifies when at least 30 addresses appear each way and the eastbound median exceeds the westbound median by at least 150 knots.",
+      "A strong westerly wind could explain the gap. The two groups can also fly at different heights, at different speeds through the air, and at different times. The receiver measures ground speed. Any wind speed and direction from Open-Meteo come from a model forecast for one grid cell at the 250 hPa pressure level, near 34,000 feet. A story may name one eastbound aircraft as an example.",
     ],
     sources: [SOURCES.openMeteo, SOURCES.phak],
     guide: ["ground-speed"],
@@ -533,7 +533,7 @@ export const kindTriggers = {
   above_rated_speed:
     "At least five reports over a minute put the airspeed 10% or more over the type's certified maximum. The airspeed is the ground speed with a modeled wind taken out, unless the aircraft reports its own true airspeed, and a second aircraft registry must list the same type.",
   winds_aloft_day:
-    "Over one day, the median ground speed of eastbound jets at or above 28,000 ft beats the westbound median by 150 knots or more, with at least 30 aircraft each way. A winds-aloft story runs at most once every three days.",
+    "Over one day, the median ground speed of eastbound aircraft at or above 28,000 ft beats the westbound median by 150 knots or more, with at least 30 aircraft each way. A winds-aloft story runs at most once every three days.",
   ...squawkTriggers(),
   special_use_code:
     "The transponder reports a code the FAA sets aside for a particular use, such as 1255 for firefighting aircraft or 4000 for military pilots in restricted or warning areas, in at least two reports eight seconds or more apart. Squawk 1202 from a glider only adds context to a soaring story.",

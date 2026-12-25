@@ -264,7 +264,7 @@ MEASUREMENT_MEANINGS = {
     "min_separation_nm": "the closest the two aircraft came horizontally",
     "vertical_separation_ft": "the height difference at that moment",
     "participant_count": "how many aircraft flew together",
-    "asymmetry_kn": "how much faster the typical eastbound jet moved over the ground",
+    "asymmetry_kn": "how much faster the typical eastbound aircraft moved over the ground",
     "east_median_kn": "the middle ground speed of the eastbound aircraft",
     "west_median_kn": "the middle ground speed of the westbound aircraft",
     "east_addresses": "how many eastbound aircraft were counted",

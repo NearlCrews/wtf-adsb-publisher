@@ -2594,6 +2594,15 @@
    {
     "type": "tuple",
     "value": [
+     "possible_go_around",
+     "departure_return",
+     "prolonged_holding",
+     "holding_stack"
+    ]
+   },
+   {
+    "type": "tuple",
+    "value": [
      "formation_flight"
     ]
    },

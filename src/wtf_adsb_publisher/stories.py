@@ -4,7 +4,6 @@ Build a fresh allowlisted packet instead of recycling private journal prose.
 Aircraft tracks are permitted; receiver coordinates and relative metrics are not.
 """
 
-import math
 import re
 import unicodedata
 from copy import deepcopy
@@ -235,7 +234,7 @@ def unsafe_text(text):
 # its optional modelled 250 hPa wind.
 WINDS_COUNTS = ("east_addresses", "west_addresses")
 WINDS_SPEEDS = ("east_median_kn", "west_median_kn")
-WINDS_HOUR = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:00")
+WINDS_HOUR = re.compile(r"\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):00")
 # A rated finding's comparison (rules._rated_altitude, rules._rated_speed, and wind.py):
 # the field each kind compares and the certified limits a block may name.
 RATED_FIELDS = kinds.table("rated_field")
@@ -650,7 +649,7 @@ def _iso_day(value):
 
 def _day_count(value):
     """A whole, non-negative number of days as the detector wrote it, or None."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if not finite(value):
         return None
     return int(value) if value >= 0 and value == int(value) else None
 
@@ -754,22 +753,27 @@ def winds_aloft(raw):
         return None
     block = {"day": day}
     for key in WINDS_COUNTS:
-        if not (count := _day_count(raw.get(key))):
+        if (count := _day_count(raw.get(key))) is None or count < 30:
             return None
         block[key] = count
     for key in WINDS_SPEEDS:
-        if (speed := _positive(raw.get(key))) is None:
+        if (speed := _positive(raw.get(key))) is None or not 300 <= speed <= 700:
             return None
         block[key] = speed
     for key in ("east_quartiles_kn", "west_quartiles_kn"):
-        if (quartiles := _quartiles(raw.get(key))) is None:
+        quartiles = _quartiles(raw.get(key))
+        median = block[key.replace("quartiles", "median")]
+        if quartiles is None or not 300 <= quartiles[0] <= median <= quartiles[1] <= 700:
             return None
         block[key] = quartiles
     asymmetry, floor = number(raw.get("asymmetry_kn")), _positive(raw.get("altitude_floor_ft"))
     if (
         asymmetry is None
-        or abs(asymmetry - (block["east_median_kn"] - block["west_median_kn"])) > 1
-        or floor is None
+        or not asymmetry.is_integer()
+        or asymmetry < 150
+        # Two independently rounded tenths and a gap rounded to the nearest knot.
+        or abs(asymmetry - (block["east_median_kn"] - block["west_median_kn"])) > 0.600001
+        or floor != 28000
     ):
         return None
     block.update(asymmetry_kn=asymmetry, altitude_floor_ft=floor)

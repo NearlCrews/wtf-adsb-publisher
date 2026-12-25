@@ -1490,6 +1490,23 @@ def _story_day(source):
     return _day(source.get("date")) or _day(facts.get("obs.date")) or _day(facts.get("obs.start"))
 
 
+@functools.lru_cache(maxsize=128)
+def _shared_sentences(kind):
+    """Only exact house wording may be shared without making two bodies look alike."""
+    shared = [story_facts.KIND_CONTEXT.get(kind, "")]
+    required = public_prose.REQUIRED_SENTENCES.get(kind, "")
+    if kind == "foreign_military":
+        sources = story_facts.FOREIGN_BASIS_WORDS.values()
+        shared.extend(required.format(fm_basis=basis) for basis in (*sources, " and ".join(sources)))
+    elif kind == "above_rated_speed":
+        shared.extend(
+            required.format(airspeed_origin=text) for text in public_prose.AIRSPEED_ORIGINS.values()
+        )
+    else:
+        shared.append(required)
+    return frozenset(_plain(text) for text in shared if text)
+
+
 def _entry(source):
     """A story or recent entry normalized for the variety checks."""
     names = _entry_names(source)
@@ -1501,6 +1518,9 @@ def _entry(source):
     if not isinstance(opener, str) or not opener:
         opener = _skeleton(paragraphs[0] if paragraphs else "", names, OPENER_TOKENS)
     facts = source.get("facts") if isinstance(source.get("facts"), dict) else {}
+    lines = [sentence for text in paragraphs for sentence in sentences(text)]
+    shared = _shared_sentences(source.get("kind") or "")
+    body = " ".join(line for line in lines if _plain(line) not in shared) or " ".join(paragraphs)
     return _Entry(
         day=_story_day(source),
         kind=source.get("kind") or "",
@@ -1511,8 +1531,8 @@ def _entry(source):
         opener=opener,
         headline_grams=_grams(normalize(source.get("headline", ""), names), 2),
         dek_grams=_grams(normalize(source.get("dek", ""), names), 3),
-        body_grams=_grams(normalize(" ".join(paragraphs), names), 3),
-        sentences=frozenset(_plain(sentence) for text in paragraphs for sentence in sentences(text)),
+        body_grams=_grams(normalize(body, names), 3),
+        sentences=frozenset(_plain(line) for line in lines),
     )
 
 
@@ -1636,7 +1656,7 @@ def variety_issues(story, recent, *, kind=None, type_code=None):
     """
     if not isinstance(story, dict):
         return ["not_a_story"]
-    entry = _entry(story)
+    entry = _entry({**story, "kind": kind} if kind else story)
     corpus = recent if isinstance(recent, Corpus) else Corpus(recent, day=entry.day)
     return _issues(entry, corpus, kind=kind, type_code=type_code)
 
@@ -2840,7 +2860,7 @@ BUILDERS = {
         "Its true airspeed read {tas}, against {gs} over the ground.",
     ),
     "wind_medians": (
-        "Eastbound jets at cruising height had a median ground speed of {east_median}, against {west_median} "
+        "Eastbound aircraft at cruising height had a median ground speed of {east_median}, against {west_median} "
         "for westbound ones.",
         "The median eastbound ground speed was {east_median}, and the westbound median was {west_median}.",
     ),
@@ -2849,8 +2869,8 @@ BUILDERS = {
         "{east_count|cap} aircraft flew east and {west_count} aircraft flew west in the comparison.",
     ),
     "wind_example": (
-        "One eastbound jet in the comparison was the one the database lists as {fast_reg}[, {fast_type_a}].",
-        "One eastbound jet in the comparison that day was {fast_reg}[, {fast_type_a}] by its database record.",
+        "One eastbound aircraft in the comparison was the one the database lists as {fast_reg}[, {fast_type_a}].",
+        "One eastbound aircraft in the comparison that day was {fast_reg}[, {fast_type_a}] by its database record.",
     ),
     "wind_hyp": (
         # A hedged cause, as in the limitation; the hypothesis check refuses any other wind wording.
@@ -4849,20 +4869,20 @@ GENERIC_RECORD = Angle(
 GENERIC_ANGLES = (GENERIC_VALUE, GENERIC_PLACE, GENERIC_RECORD)
 
 # A winds aloft day has no aircraft subject: the comparison of the two directions is the story,
-# and one eastbound jet in the comparison appears only as an example (the engine's primary is the
-# day's carrier, not its fastest jet). The headline is fixed.
+# and one eastbound aircraft in the comparison appears only as an example (the engine's primary is the
+# day's carrier, not its fastest aircraft). The headline is fixed.
 WINDS_GAP = Angle(
     "asymmetry",
-    "How much faster eastbound jets moved over the ground than westbound ones; the wind was not measured.",
+    "How much faster eastbound aircraft moved over the ground than westbound ones; the wind was not measured.",
     headlines=FIXED_FORM,
     deks=(
-        "Eastbound jets ran {asymmetry} faster over the ground than westbound ones on {wind_day}.",
+        "Eastbound aircraft ran {asymmetry} faster over the ground than westbound ones on {wind_day}.",
         "On {wind_day}, the median eastbound ground speed beat the westbound median by {asymmetry}.",
     ),
     openers=(
-        "On {date}, eastbound jets at cruising height moved {asymmetry} faster over the ground than westbound "
+        "On {date}, eastbound aircraft at cruising height moved {asymmetry} faster over the ground than westbound "
         "ones.",
-        "The median ground speeds of eastbound and westbound jets differed by {asymmetry} on {date}.",
+        "The median ground speeds of eastbound and westbound aircraft differed by {asymmetry} on {date}.",
     ),
     body=("wind_medians", "wind_counts", "/", "wind_hyp", "wind_example", "winds_hedge", "limit"),
     tier=0,
@@ -4874,12 +4894,12 @@ WINDS_MEDIANS = Angle(
     headlines=FIXED_FORM,
     deks=(
         "The median ground speed was {east_median} eastbound and {west_median} westbound on {wind_day}.",
-        "Jets heading east had a median ground speed of {east_median}, and jets heading west {west_median}.",
+        "Aircraft heading east had a median ground speed of {east_median}, and aircraft heading west {west_median}.",
     ),
     openers=(
-        "On {date}, the median ground speed of eastbound jets at cruising height was {east_median}, against "
+        "On {date}, the median ground speed of eastbound aircraft at cruising height was {east_median}, against "
         "{west_median} for westbound ones.",
-        "Jets heading east on {date} had a median ground speed of {east_median}; those heading west had "
+        "Aircraft heading east on {date} had a median ground speed of {east_median}; those heading west had "
         "{west_median}.",
     ),
     body=("wind_counts", "wind_hyp", "/", "wind_example", "winds_hedge", "limit"),
@@ -4888,16 +4908,16 @@ WINDS_MEDIANS = Angle(
 )
 WINDS_EXAMPLE = Angle(
     "example",
-    "One eastbound jet in the comparison as an example of the gap, never as the subject.",
+    "One eastbound aircraft in the comparison as an example of the gap, never as the subject.",
     headlines=FIXED_FORM,
     deks=(
-        "Jets flying east on {wind_day} outpaced those flying west by {asymmetry} in median ground speed.",
+        "Aircraft flying east on {wind_day} outpaced those flying west by {asymmetry} in median ground speed.",
         "On {wind_day}, the eastbound median ground speed ran {asymmetry} above the westbound one.",
     ),
     openers=(
-        "On {date}, one eastbound jet at cruising height in the comparison was {fast_reg}[, {fast_type_a}] by "
+        "On {date}, one eastbound aircraft at cruising height in the comparison was {fast_reg}[, {fast_type_a}] by "
         "its database record.",
-        "One eastbound jet in the comparison on {date} was the one the database lists as {fast_reg}"
+        "One eastbound aircraft in the comparison on {date} was the one the database lists as {fast_reg}"
         "[, {fast_type_a}].",
     ),
     body=("wind_medians", "wind_counts", "/", "wind_hyp", "winds_hedge", "limit"),
@@ -5295,7 +5315,7 @@ SEO_FACTS = {
     **dict.fromkeys(SQUAWK_CODE_KINDS, "squawk {code}"),
     **dict.fromkeys(STATUS_CODE_KINDS, "{status} status"),
     **dict.fromkeys(SHAPE_KINDS, "{shape}"),
-    "winds_aloft_day": "eastbound jets {asymmetry} faster",
+    "winds_aloft_day": "eastbound aircraft {asymmetry} faster",
     "unregistered_address": "no registry entry",
 }
 PAIR_SEO = {
@@ -5318,7 +5338,7 @@ def seo_candidates(kind):
         return ("{fs_operator} spotted for the first time", *IDENTITY_SEO)
     if kind == "winds_aloft_day":
         # No aircraft subject: the title names the day and the gap.
-        return ("Strong winds aloft on {wind_day}", "Winds aloft: " + SEO_FACTS[kind])
+        return ("Higher eastbound ground speeds on {wind_day}", "Winds aloft: " + SEO_FACTS[kind])
     if kind == "unregistered_address":
         return ("Address {hex_upper} flew with no registry entry", "{hex_upper}: " + SEO_FACTS[kind])
     if kind == "first_country_here":

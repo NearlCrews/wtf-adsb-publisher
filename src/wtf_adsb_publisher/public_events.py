@@ -1146,7 +1146,7 @@ def _measurements(packet, *, strict=True):
         measurements.append(_window(item, start, end, "Episode ends before it starts"))
     winds = packet.get("winds_aloft") if packet.get("kind") == "winds_aloft_day" else None
     if winds is not None:
-        if not isinstance(winds, dict):
+        if stories.winds_aloft(winds) is None:
             raise ValueError("Invalid winds-aloft measurements")
         for field, (label, unit) in WINDS_MEASUREMENTS.items():
             item = {"key": field, "label": label, "value": _number(winds.get(field)), "unit": unit}

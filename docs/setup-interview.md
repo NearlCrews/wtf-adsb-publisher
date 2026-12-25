@@ -141,10 +141,10 @@ Paid writing is off by default. Turn it on only when the user says yes.
 | Key | Type | Default | Validation | Why |
 | --- | --- | --- | --- | --- |
 | `ai.enabled` | boolean | `false` | `true` only after the user says yes to paid OpenAI requests. | With `false`, stories still publish in their deterministic wording, and the writers make no paid request. |
-| `ai.public_model` | choice | `gpt-6.1-sol` | `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-sol`, or `gpt-6-astra`, the models with a pinned price. | The model for public story prose and research. |
+| `ai.public_model` | choice | `gpt-6.2-sol` | `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol`, or `gpt-6-astra`, the models with a pinned price. | The model for public story prose and research. |
 | `ai.reasoning_effort` | choice | `low` | `low`, `medium`, or `high`. | More effort costs more per story. |
 | `ai.daily_budget_usd` | number | `1.00` | 0 to 1000, and at least `ai.public_reserve_usd`. | One cap for every AI request in a UTC day. The writers wait for the next day once it is spent. |
-| `ai.public_reserve_usd` | number | `0.75` | 0 to 1000, no more than the daily budget, and at least the largest public request reservation for the chosen model and effort ($0.595 for `gpt-6.1-sol` at `low`); `check` computes it. | Held for public prose and research, so other requests stop at the cap less this amount. |
+| `ai.public_reserve_usd` | number | `0.75` | 0 to 1000, no more than the daily budget, and at least the largest public request reservation for the chosen model and effort ($0.595 for `gpt-6.2-sol` at `low`); `check` computes it. | Held for public prose and research, so other requests stop at the cap less this amount. |
 | `openai_key_file` | path | none | Required when `ai.enabled` is true. The same path rules and `check` rules as `ghost_key_file`. Without it, configure points Compose at an empty `no-openai-key` file. | The OpenAI API key, given to the two writers as a Compose secret. Ask for the path only, never the key. |
 
 ## Schedule

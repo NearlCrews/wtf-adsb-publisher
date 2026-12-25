@@ -33,7 +33,7 @@ if not math.isfinite(DAILY_BUDGET) or DAILY_BUDGET < 0:
     raise ValueError("AI_DAILY_BUDGET_USD must be finite and nonnegative")
 if not math.isfinite(PUBLIC_RESERVE) or PUBLIC_RESERVE < 0:
     raise ValueError("AI_PUBLIC_RESERVE_USD must be finite and nonnegative")
-# USD per token on the standard tier, checked 2026-10-06 against
+# USD per token on the standard tier, checked 2026-12-25 against
 # https://developers.openai.com/api/docs/pricing and the model pages under
 # https://developers.openai.com/api/docs/models/. Input is priced at the
 # cache-write rate, the highest input rate, so estimates never understate a
@@ -43,14 +43,15 @@ PRICES = {
     "gpt-6-luna": (0.125 / 1_000_000, 0.50 / 1_000_000),
     "gpt-6-sol": (2.50 / 1_000_000, 10.00 / 1_000_000),
     "gpt-6.1-sol": (2.50 / 1_000_000, 10.00 / 1_000_000),
+    "gpt-6.2-sol": (2.50 / 1_000_000, 10.00 / 1_000_000),
     "gpt-6-astra": (12.50 / 1_000_000, 50.00 / 1_000_000),
 }
-PRICES_CHECKED = "2026-10-06"
+PRICES_CHECKED = "2026-12-25"
 FALLBACK_MODEL = "gpt-6-luna"
 # Public story prose, type research and weekly research use a stronger model. A
 # model without a pinned price cannot be budgeted, so it falls back to the
 # cheapest known one.
-REQUESTED_PUBLIC_MODEL = os.getenv("AI_PUBLIC_MODEL", "gpt-6.1-sol")
+REQUESTED_PUBLIC_MODEL = os.getenv("AI_PUBLIC_MODEL", "gpt-6.2-sol")
 PUBLIC_MODEL = REQUESTED_PUBLIC_MODEL if REQUESTED_PUBLIC_MODEL in PRICES else FALLBACK_MODEL
 PUBLIC_PRICES = PRICES[PUBLIC_MODEL]
 PUBLIC_EFFORT = os.getenv("AI_PUBLIC_REASONING_EFFORT", "low")
@@ -64,10 +65,8 @@ PUBLIC_TIMEOUT = {"low": 180, "medium": 300, "high": 420}[PUBLIC_EFFORT]
 # budgeted at the highest known price rather than understated.
 INPUT_PRICE, OUTPUT_PRICE = PRICES.get(MODEL) or max(PRICES.values())
 MAX_OUTPUT = 6500
-# Prompt cache: a cached prefix is read at a tenth of the standard input rate
-# (checked with PRICES_CHECKED). The table prices input at the cache-write rate,
-# so a tenth of it still overstates a cached read. The 30-minute lifetime covers
-# the gap between the writer's half-hourly passes.
+# Use a conservative upper bound for cached reads across supported models.
+# A tenth of the 30-minute write price covers both Sol generations and Luna.
 CACHED_INPUT_FACTOR = 0.1
 CACHE_TTL = "30m"
 MAX_REQUEST_BYTES = 80000
@@ -233,8 +232,8 @@ def _count(value):
 def estimated_usage(usage, *, prices=None):
     """Token counts and their estimated cost; `prices` is a model's (input, output) per-token pair.
 
-    Input tokens the API reports as read from the prompt cache cost a tenth of
-    the input price; an absent or malformed cache breakdown counts as no cache.
+    Cached reads use a conservative fraction of the write price. An absent
+    or malformed cache breakdown counts as no cache.
     """
     usage = usage if isinstance(usage, dict) else {}
     inp, out = usage.get("input_tokens"), usage.get("output_tokens")
@@ -242,7 +241,7 @@ def estimated_usage(usage, *, prices=None):
         return 0, 0, None
     details = usage.get("input_tokens_details")
     cached = details.get("cached_tokens") if isinstance(details, dict) else None
-    cached = min(cached, inp) if _count(cached) else 0
+    cached = cached if _count(cached) and cached <= inp else 0
     input_price, output_price = prices or (INPUT_PRICE, OUTPUT_PRICE)
     return (
         inp,
